@@ -36,6 +36,12 @@ export default defineConfig({
             return "vendor-react";
           }
           if (
+            id.includes("node_modules/firebase") ||
+            id.includes("node_modules/@firebase")
+          ) {
+            return "vendor-firebase";
+          }
+          if (
             id.includes("/src/api/") ||
             id.includes("/src/workspace/uiLanguage") ||
             id.includes("/src/workspace/motion") ||
