@@ -3769,7 +3769,12 @@ _STATIC_MIME_TYPES: Final[dict[str, str]] = {
 _SPA_CSP: Final[str] = (
     "default-src 'self'; script-src 'self' 'unsafe-inline'; "
     "style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; "
-    "font-src 'self' data:; connect-src 'self'"
+    "font-src 'self' data:; connect-src 'self' "
+    "https://firebasevertexai.googleapis.com "
+    "https://content-firebaseappcheck.googleapis.com "
+    "https://firebaseappcheck.googleapis.com "
+    "https://generativelanguage.googleapis.com "
+    "https://firebaseinstallations.googleapis.com"
 )
 
 

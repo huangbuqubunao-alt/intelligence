@@ -129,6 +129,8 @@ def test_single_port_static_spa_server_serves_assets_and_enforces_api_guards(
         assert r_root.getheader("X-Content-Type-Options") == "nosniff"
         csp_html = r_root.getheader("Content-Security-Policy") or ""
         assert "script-src 'self' 'unsafe-inline'" in csp_html
+        assert "https://firebasevertexai.googleapis.com" in csp_html
+        assert "https://content-firebaseappcheck.googleapis.com" in csp_html
         assert body_root == index_bytes
 
         conn.request("GET", "/Content/vidDemoAgt1")
