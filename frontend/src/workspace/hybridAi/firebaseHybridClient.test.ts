@@ -3,10 +3,13 @@ import {
   DEFAULT_CLOUD_MODEL,
   HYBRID_ON_DEVICE_CHAR_LIMIT,
   answerCrossVideoResearchHybrid,
+  appendHybridTelemetry,
   auditLocalNotePrivacyHybrid,
   chooseHybridModeForTask,
   clearHybridConfig,
   clearHybridTelemetry,
+  configureAppCheckGlobals,
+  ensureFirebaseAppCheck,
   getDefaultHybridConfig,
   isHybridConfigReady,
   loadHybridConfig,
@@ -14,7 +17,10 @@ import {
   parseChromeMajorVersion,
   parseFirebaseConfigSnippet,
   probeOnDeviceCapability,
+  runHybridConnectionTest,
   saveHybridConfig,
+  subscribeHybridConfigChange,
+  subscribeHybridTelemetryChange,
   summarizeHybridTelemetry,
   verifyVideoEvidenceHybrid,
   type FirebaseHybridConfig,
@@ -342,5 +348,185 @@ describe("hybrid inference workflows & telemetry", () => {
     expect(summary.onDeviceRuns).toBe(1);
     expect(summary.inCloudRuns).toBe(1);
     expect(summary.onDeviceHitRate).toBe(0.5);
+  });
+});
+
+describe("App Check configuration & live event subscriptions", () => {
+  let storage: Storage;
+
+  beforeEach(() => {
+    storage = createMemoryStorage();
+    clearHybridConfig(storage);
+    clearHybridTelemetry(storage);
+  });
+
+  it("defaults appCheckMode to disabled and persists sanitized App Check fields", () => {
+    expect(getDefaultHybridConfig().appCheckMode).toBe("disabled");
+
+    const saved = saveHybridConfig(
+      makeReadyConfig({
+        appCheckMode: "debug",
+        appCheckDebugToken: "  debug-uuid-123  ",
+        appCheckSiteKey: "  6LcTestSiteKey  ",
+      }),
+      storage,
+    );
+    expect(saved.appCheckMode).toBe("debug");
+    expect(saved.appCheckDebugToken).toBe("debug-uuid-123");
+    expect(saved.appCheckSiteKey).toBe("6LcTestSiteKey");
+
+    const reloaded = loadHybridConfig(storage);
+    expect(reloaded.appCheckMode).toBe("debug");
+    expect(reloaded.appCheckDebugToken).toBe("debug-uuid-123");
+    expect(reloaded.appCheckSiteKey).toBe("6LcTestSiteKey");
+  });
+
+  it("notifies config and telemetry subscribers on save/clear/append and unsubscribes cleanly", () => {
+    const configSpy = vi.fn();
+    const telemetrySpy = vi.fn();
+    const unsubCfg = subscribeHybridConfigChange(configSpy);
+    const unsubTel = subscribeHybridTelemetryChange(telemetrySpy);
+
+    saveHybridConfig(makeReadyConfig(), storage);
+    clearHybridConfig(storage);
+    appendHybridTelemetry(
+      {
+        id: "t1",
+        taskKind: "connection_test",
+        requestedMode: "prefer_on_device",
+        actualSource: "on_device",
+        latencyMs: 42,
+        estimatedCloudTokensSaved: 18,
+        timestamp: new Date().toISOString(),
+      },
+      storage,
+    );
+    clearHybridTelemetry(storage);
+
+    expect(configSpy).toHaveBeenCalledTimes(2);
+    expect(telemetrySpy).toHaveBeenCalledTimes(2);
+
+    unsubCfg();
+    unsubTel();
+    saveHybridConfig(makeReadyConfig(), storage);
+    clearHybridTelemetry(storage);
+    expect(configSpy).toHaveBeenCalledTimes(2);
+    expect(telemetrySpy).toHaveBeenCalledTimes(2);
+  });
+
+  it("configures FIREBASE_APPCHECK_DEBUG_TOKEN global safely by mode", () => {
+    const fakeGlobal: Record<string, unknown> = {};
+
+    configureAppCheckGlobals(
+      makeReadyConfig({ appCheckMode: "debug", appCheckDebugToken: "token-abc" }),
+      fakeGlobal,
+    );
+    expect(fakeGlobal.FIREBASE_APPCHECK_DEBUG_TOKEN).toBe("token-abc");
+
+    configureAppCheckGlobals(
+      makeReadyConfig({ appCheckMode: "debug", appCheckDebugToken: "   " }),
+      fakeGlobal,
+    );
+    expect(fakeGlobal.FIREBASE_APPCHECK_DEBUG_TOKEN).toBe(true);
+
+    configureAppCheckGlobals(
+      makeReadyConfig({ appCheckMode: "recaptcha_v3", appCheckSiteKey: "site-key" }),
+      fakeGlobal,
+    );
+    expect("FIREBASE_APPCHECK_DEBUG_TOKEN" in fakeGlobal).toBe(false);
+  });
+
+  it("initializes App Check with CustomProvider in tokenless debug mode and ReCaptchaV3Provider when siteKey is provided", async () => {
+    const initMock = vi.fn().mockReturnValue({ app: { name: "app-1" } });
+    class FakeCustomProvider {
+      options: unknown;
+      constructor(options: unknown) {
+        this.options = options;
+      }
+    }
+    class FakeReCaptchaV3Provider {
+      siteKey: string;
+      constructor(siteKey: string) {
+        this.siteKey = siteKey;
+      }
+    }
+    const fakeMod = {
+      initializeAppCheck: initMock,
+      CustomProvider: FakeCustomProvider,
+      ReCaptchaV3Provider: FakeReCaptchaV3Provider,
+    };
+
+    const disabledRes = await ensureFirebaseAppCheck(
+      { name: "app-disabled" },
+      makeReadyConfig({ appCheckMode: "disabled" }),
+      fakeMod,
+      {},
+    );
+    expect(disabledRes).toBe(false);
+    expect(initMock).not.toHaveBeenCalled();
+
+    const debugGlobal: Record<string, unknown> = {};
+    const debugRes = await ensureFirebaseAppCheck(
+      { name: "app-debug-only" },
+      makeReadyConfig({ appCheckMode: "debug", appCheckDebugToken: "dbg-123" }),
+      fakeMod,
+      debugGlobal,
+    );
+    expect(debugRes).toBe(true);
+    expect(debugGlobal.FIREBASE_APPCHECK_DEBUG_TOKEN).toBe("dbg-123");
+    expect(initMock).toHaveBeenCalledTimes(1);
+    expect(initMock.mock.calls[0][1].provider).toBeInstanceOf(FakeCustomProvider);
+    expect(initMock.mock.calls[0][1].isTokenAutoRefreshEnabled).toBe(true);
+
+    await expect(
+      ensureFirebaseAppCheck(
+        { name: "app-missing-key" },
+        makeReadyConfig({ appCheckMode: "recaptcha_v3", appCheckSiteKey: "" }),
+        fakeMod,
+        {},
+      ),
+    ).rejects.toThrow(/APP_CHECK_SITE_KEY_MISSING/);
+
+    const recaptchaRes = await ensureFirebaseAppCheck(
+      { name: "app-recaptcha" },
+      makeReadyConfig({ appCheckMode: "recaptcha_v3", appCheckSiteKey: "site-xyz" }),
+      fakeMod,
+      {},
+    );
+    expect(recaptchaRes).toBe(true);
+    expect(initMock).toHaveBeenCalledTimes(2);
+    expect(initMock.mock.calls[1][1].provider).toBeInstanceOf(FakeReCaptchaV3Provider);
+    expect((initMock.mock.calls[1][1].provider as FakeReCaptchaV3Provider).siteKey).toBe("site-xyz");
+  });
+
+  it("runs a live hybrid connection probe and records connection_test telemetry", async () => {
+    await expect(
+      runHybridConnectionTest({
+        config: getDefaultHybridConfig(),
+        storage,
+      }),
+    ).rejects.toThrow(/HYBRID_AI_DISABLED/);
+
+    const adapter: HybridSdkAdapter = {
+      generate: vi.fn().mockResolvedValue({
+        inferenceSource: "on_device",
+        text: "HYBRID_OK",
+      }),
+    };
+
+    const result = await runHybridConnectionTest({
+      config: makeReadyConfig({ appCheckMode: "debug", appCheckDebugToken: "dbg-1" }),
+      adapter,
+      storage,
+    });
+
+    expect(result.ok).toBe(true);
+    expect(result.inferenceSource).toBe("on_device");
+    expect(result.replyPreview).toBe("HYBRID_OK");
+    expect(result.appCheckMode).toBe("debug");
+
+    const records = loadHybridTelemetry(storage);
+    expect(records).toHaveLength(1);
+    expect(records[0].taskKind).toBe("connection_test");
   });
 });

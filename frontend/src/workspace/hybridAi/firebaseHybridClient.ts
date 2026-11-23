@@ -1,3 +1,4 @@
+import type { FirebaseApp } from "firebase/app";
 import {
   DEFAULT_CLOUD_MODEL,
   appendHybridTelemetry,
@@ -8,6 +9,8 @@ import type {
   EvidenceCheckResult,
   EvidenceChunkInput,
   FirebaseHybridConfig,
+  HybridAppCheckMode,
+  HybridConnectionTestResult,
   HybridInferenceSource,
   HybridRoutingMode,
   HybridTaskKind,
@@ -18,6 +21,20 @@ import type {
 
 export const HYBRID_ON_DEVICE_CHAR_LIMIT = 6000;
 export const FIREBASE_HYBRID_APP_NAME = "yia-hybrid-ai";
+
+/** Minimal structural subset of `firebase/app-check` for lazy loading and unit testing. */
+export interface AppCheckModuleLike {
+  initializeAppCheck(
+    app: unknown,
+    options: { provider: unknown; isTokenAutoRefreshEnabled?: boolean },
+  ): unknown;
+  CustomProvider: new (options: {
+    getToken: () => Promise<{ token: string; expireTimeMillis: number }>;
+  }) => unknown;
+  ReCaptchaV3Provider: new (siteKey: string) => unknown;
+}
+
+const initializedAppCheckApps = new WeakSet<object>();
 
 /** Minimal adapter interface isolating Firebase AI Logic SDK calls for testing and lazy loading. */
 export interface HybridSdkAdapter {
@@ -126,6 +143,106 @@ export function chooseHybridModeForTask(input: {
 }
 
 /**
+ * Applies or clears `globalThis.FIREBASE_APPCHECK_DEBUG_TOKEN` before `initializeAppCheck`
+ * so local/demo environments can authenticate Firebase AI Logic with App Check debug tokens.
+ */
+export function configureAppCheckGlobals(
+  config: FirebaseHybridConfig,
+  globalObj?: Record<string, unknown>,
+): void {
+  const target =
+    globalObj ??
+    (typeof globalThis !== "undefined"
+      ? (globalThis as unknown as Record<string, unknown>)
+      : undefined);
+  if (!target) return;
+
+  const mode: HybridAppCheckMode = config.appCheckMode ?? "disabled";
+  if (mode === "debug") {
+    const token = config.appCheckDebugToken?.trim();
+    target.FIREBASE_APPCHECK_DEBUG_TOKEN = token ? token : true;
+    return;
+  }
+
+  delete target.FIREBASE_APPCHECK_DEBUG_TOKEN;
+}
+
+/**
+ * Lazily activates Firebase App Check for the hybrid `FirebaseApp` when `appCheckMode`
+ * is `"debug"` or `"recaptcha_v3"`. Uses a no-op `CustomProvider` when `"debug"` is active
+ * without a reCAPTCHA site key so local/offline demos avoid external reCAPTCHA script loads.
+ */
+export async function ensureFirebaseAppCheck(
+  firebaseApp: unknown,
+  config: FirebaseHybridConfig,
+  appCheckModule?: AppCheckModuleLike,
+  globalObj?: Record<string, unknown>,
+): Promise<boolean> {
+  const mode: HybridAppCheckMode = config.appCheckMode ?? "disabled";
+  if (mode === "disabled") {
+    return false;
+  }
+
+  const appObj = firebaseApp && typeof firebaseApp === "object" ? firebaseApp : null;
+  if (appObj && initializedAppCheckApps.has(appObj)) {
+    return true;
+  }
+
+  const siteKey = config.appCheckSiteKey?.trim() ?? "";
+  if (mode === "recaptcha_v3" && !siteKey) {
+    throw new Error(
+      "APP_CHECK_SITE_KEY_MISSING: Firebase App Check reCAPTCHA v3 mode requires a reCAPTCHA v3 site key.",
+    );
+  }
+
+  configureAppCheckGlobals(config, globalObj);
+
+  try {
+    if (appCheckModule) {
+      const provider = siteKey
+        ? new appCheckModule.ReCaptchaV3Provider(siteKey)
+        : new appCheckModule.CustomProvider({
+            getToken: async () => ({
+              token: "",
+              expireTimeMillis: Date.now(),
+            }),
+          });
+      appCheckModule.initializeAppCheck(firebaseApp, {
+        provider,
+        isTokenAutoRefreshEnabled: true,
+      });
+    } else {
+      const mod = await import("firebase/app-check");
+      const provider = siteKey
+        ? new mod.ReCaptchaV3Provider(siteKey)
+        : new mod.CustomProvider({
+            getToken: async () => ({
+              token: "",
+              expireTimeMillis: Date.now(),
+            }),
+          });
+      mod.initializeAppCheck(firebaseApp as FirebaseApp, {
+        provider,
+        isTokenAutoRefreshEnabled: true,
+      });
+    }
+  } catch (err) {
+    const code =
+      err && typeof err === "object" && "code" in err
+        ? String((err as { code?: unknown }).code ?? "")
+        : "";
+    if (!code.includes("already-initialized")) {
+      throw err;
+    }
+  }
+
+  if (appObj) {
+    initializedAppCheckApps.add(appObj);
+  }
+  return true;
+}
+
+/**
  * Creates the production Firebase AI Logic hybrid adapter using lazy dynamic imports
  * so zero Firebase bytes execute until the user explicitly opts in.
  */
@@ -143,7 +260,15 @@ export function createFirebaseHybridAdapter(): HybridSdkAdapter {
         import("firebase/ai"),
       ]);
 
-      const fingerprint = `${config.apiKey.trim()}|${config.projectId.trim()}|${config.appId.trim()}|${config.authDomain?.trim() ?? ""}`;
+      const fingerprint = [
+        config.apiKey.trim(),
+        config.projectId.trim(),
+        config.appId.trim(),
+        config.authDomain?.trim() ?? "",
+        config.appCheckMode ?? "disabled",
+        config.appCheckDebugToken?.trim() ?? "",
+        config.appCheckSiteKey?.trim() ?? "",
+      ].join("|");
       const existing = getApps().find((app) => app.name === FIREBASE_HYBRID_APP_NAME);
 
       let firebaseApp = existing;
@@ -163,6 +288,10 @@ export function createFirebaseHybridAdapter(): HybridSdkAdapter {
           FIREBASE_HYBRID_APP_NAME,
         );
         cachedAppEntry = { fingerprint, appName: FIREBASE_HYBRID_APP_NAME };
+      }
+
+      if (config.appCheckMode && config.appCheckMode !== "disabled") {
+        await ensureFirebaseAppCheck(firebaseApp, config);
       }
 
       const {
@@ -592,6 +721,57 @@ export async function answerCrossVideoResearchHybrid(params: {
     requestedMode: decision.mode,
     inferenceSource: res.inferenceSource,
     latencyMs,
+    ...(fallbackNote ? { fallbackNote } : {}),
+  };
+}
+
+/**
+ * Runs a tiny end-to-end Firebase AI Logic Hybrid Inference connectivity probe
+ * (verifying App Check + Gemini Nano / cloud fallback routing) and logs telemetry.
+ */
+export async function runHybridConnectionTest(params: {
+  config: FirebaseHybridConfig;
+  modeOverride?: HybridRoutingMode;
+  adapter?: HybridSdkAdapter;
+  storage?: Storage | null;
+}): Promise<HybridConnectionTestResult> {
+  assertEnabledConfig(params.config);
+  const requestedMode = params.modeOverride ?? params.config.defaultMode;
+  const prompt = "Health check: reply with HYBRID_OK.";
+  const systemInstruction = "Reply concisely with HYBRID_OK.";
+  const adapter = params.adapter ?? createFirebaseHybridAdapter();
+
+  const started = nowMs();
+  const res = await adapter.generate({
+    config: params.config,
+    mode: requestedMode,
+    prompt,
+    systemInstruction,
+    temperature: 0,
+  });
+  const latencyMs = Math.max(0, Math.round(nowMs() - started));
+  const fallbackNote = buildFallbackNote(requestedMode, res.inferenceSource);
+
+  appendHybridTelemetry(
+    createTelemetryRecord({
+      taskKind: "connection_test",
+      requestedMode,
+      actualSource: res.inferenceSource,
+      latencyMs,
+      promptChars: prompt.length,
+      responseText: res.text,
+      fallbackNote,
+    }),
+    params.storage,
+  );
+
+  return {
+    ok: true,
+    requestedMode,
+    inferenceSource: res.inferenceSource,
+    latencyMs,
+    replyPreview: res.text.trim().slice(0, 120) || "HYBRID_OK",
+    appCheckMode: params.config.appCheckMode ?? "disabled",
     ...(fallbackNote ? { fallbackNote } : {}),
   };
 }

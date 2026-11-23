@@ -12,7 +12,11 @@ export type HybridInferenceSource = "on_device" | "in_cloud" | "unknown";
 export type HybridTaskKind =
   | "evidence_verify"
   | "privacy_audit"
-  | "cross_video_qa";
+  | "cross_video_qa"
+  | "connection_test";
+
+/** Supported Firebase App Check attestation strategies. */
+export type HybridAppCheckMode = "disabled" | "debug" | "recaptcha_v3";
 
 /** Opt-in configuration for Firebase AI Logic Hybrid Inference. */
 export interface FirebaseHybridConfig {
@@ -23,6 +27,9 @@ export interface FirebaseHybridConfig {
   authDomain?: string;
   cloudModel: string;
   defaultMode: HybridRoutingMode;
+  appCheckMode?: HybridAppCheckMode;
+  appCheckDebugToken?: string;
+  appCheckSiteKey?: string;
 }
 
 /** Normalized availability status of Chrome's built-in on-device Gemini Nano model. */
@@ -112,5 +119,16 @@ export interface CrossVideoHybridAnswer {
   requestedMode: HybridRoutingMode;
   inferenceSource: HybridInferenceSource;
   latencyMs: number;
+  fallbackNote?: string;
+}
+
+/** Output of a lightweight live hybrid connection & App Check probe. */
+export interface HybridConnectionTestResult {
+  ok: true;
+  requestedMode: HybridRoutingMode;
+  inferenceSource: HybridInferenceSource;
+  latencyMs: number;
+  replyPreview: string;
+  appCheckMode: HybridAppCheckMode;
   fallbackNote?: string;
 }

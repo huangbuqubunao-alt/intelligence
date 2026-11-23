@@ -1,5 +1,6 @@
 import type {
   FirebaseHybridConfig,
+  HybridAppCheckMode,
   HybridRoutingMode,
   HybridTelemetryRecord,
   HybridTelemetrySummary,
@@ -7,6 +8,8 @@ import type {
 
 export const HYBRID_CONFIG_STORAGE_KEY = "yia.hybrid-ai.config.v1";
 export const HYBRID_TELEMETRY_STORAGE_KEY = "yia.hybrid-ai.telemetry.v1";
+export const HYBRID_CONFIG_EVENT = "yia:hybrid-config-changed";
+export const HYBRID_TELEMETRY_EVENT = "yia:hybrid-telemetry-changed";
 export const HYBRID_TELEMETRY_MAX_RECORDS = 50;
 export const DEFAULT_CLOUD_MODEL = "gemini-2.5-flash";
 
@@ -15,6 +18,12 @@ const VALID_MODES: readonly HybridRoutingMode[] = [
   "only_on_device",
   "prefer_in_cloud",
   "only_in_cloud",
+];
+
+const VALID_APP_CHECK_MODES: readonly HybridAppCheckMode[] = [
+  "disabled",
+  "debug",
+  "recaptcha_v3",
 ];
 
 function resolveDefaultStorage(): Storage | null {
@@ -44,9 +53,72 @@ function normalizeRoutingMode(value: unknown): HybridRoutingMode {
     : "prefer_on_device";
 }
 
+function normalizeAppCheckMode(value: unknown): HybridAppCheckMode {
+  return typeof value === "string" &&
+    (VALID_APP_CHECK_MODES as readonly string[]).includes(value)
+    ? (value as HybridAppCheckMode)
+    : "disabled";
+}
+
+function dispatchHybridEvent(eventName: string): void {
+  try {
+    if (typeof window !== "undefined" && typeof window.dispatchEvent === "function") {
+      window.dispatchEvent(new Event(eventName));
+    }
+  } catch {
+    // Non-browser environment; ignore event dispatch errors.
+  }
+}
+
+/** Subscribes to live hybrid config updates (same-tab CustomEvent + cross-tab StorageEvent). */
+export function subscribeHybridConfigChange(listener: () => void): () => void {
+  if (typeof window === "undefined" || typeof window.addEventListener !== "function") {
+    return () => {};
+  }
+  const onStorage = (event: StorageEvent) => {
+    if (event.key === null || event.key === HYBRID_CONFIG_STORAGE_KEY) {
+      listener();
+    }
+  };
+  window.addEventListener(HYBRID_CONFIG_EVENT, listener);
+  window.addEventListener("storage", onStorage);
+  return () => {
+    window.removeEventListener(HYBRID_CONFIG_EVENT, listener);
+    window.removeEventListener("storage", onStorage);
+  };
+}
+
+/** Subscribes to live hybrid telemetry updates (same-tab CustomEvent + cross-tab StorageEvent). */
+export function subscribeHybridTelemetryChange(listener: () => void): () => void {
+  if (typeof window === "undefined" || typeof window.addEventListener !== "function") {
+    return () => {};
+  }
+  const onStorage = (event: StorageEvent) => {
+    if (event.key === null || event.key === HYBRID_TELEMETRY_STORAGE_KEY) {
+      listener();
+    }
+  };
+  window.addEventListener(HYBRID_TELEMETRY_EVENT, listener);
+  window.addEventListener("storage", onStorage);
+  return () => {
+    window.removeEventListener(HYBRID_TELEMETRY_EVENT, listener);
+    window.removeEventListener("storage", onStorage);
+  };
+}
+
 /** Returns the default opt-in Firebase hybrid configuration (disabled unless configured). */
 export function getDefaultHybridConfig(): FirebaseHybridConfig {
   const authDomain = readEnvValue("VITE_FIREBASE_AUTH_DOMAIN");
+  const envDebugToken = readEnvValue("VITE_FIREBASE_APPCHECK_DEBUG_TOKEN");
+  const envSiteKey = readEnvValue("VITE_FIREBASE_APPCHECK_SITE_KEY");
+  const rawAppCheckMode = readEnvValue("VITE_FIREBASE_APPCHECK_MODE");
+  const appCheckMode: HybridAppCheckMode = rawAppCheckMode
+    ? normalizeAppCheckMode(rawAppCheckMode)
+    : envDebugToken
+      ? "debug"
+      : envSiteKey
+        ? "recaptcha_v3"
+        : "disabled";
   return {
     enabled: false,
     apiKey: readEnvValue("VITE_FIREBASE_API_KEY"),
@@ -55,6 +127,9 @@ export function getDefaultHybridConfig(): FirebaseHybridConfig {
     ...(authDomain ? { authDomain } : {}),
     cloudModel: readEnvValue("VITE_FIREBASE_CLOUD_MODEL") || DEFAULT_CLOUD_MODEL,
     defaultMode: "prefer_on_device",
+    appCheckMode,
+    ...(envDebugToken ? { appCheckDebugToken: envDebugToken } : {}),
+    ...(envSiteKey ? { appCheckSiteKey: envSiteKey } : {}),
   };
 }
 
@@ -71,6 +146,14 @@ export function loadHybridConfig(storage?: Storage | null): FirebaseHybridConfig
       typeof parsed.authDomain === "string" && parsed.authDomain.trim()
         ? parsed.authDomain.trim()
         : fallback.authDomain;
+    const appCheckDebugToken =
+      typeof parsed.appCheckDebugToken === "string"
+        ? parsed.appCheckDebugToken.trim() || undefined
+        : fallback.appCheckDebugToken;
+    const appCheckSiteKey =
+      typeof parsed.appCheckSiteKey === "string"
+        ? parsed.appCheckSiteKey.trim() || undefined
+        : fallback.appCheckSiteKey;
     return {
       enabled: Boolean(parsed.enabled),
       apiKey: typeof parsed.apiKey === "string" ? parsed.apiKey.trim() : fallback.apiKey,
@@ -83,6 +166,9 @@ export function loadHybridConfig(storage?: Storage | null): FirebaseHybridConfig
           ? parsed.cloudModel.trim()
           : fallback.cloudModel,
       defaultMode: normalizeRoutingMode(parsed.defaultMode),
+      appCheckMode: normalizeAppCheckMode(parsed.appCheckMode ?? fallback.appCheckMode),
+      ...(appCheckDebugToken ? { appCheckDebugToken } : {}),
+      ...(appCheckSiteKey ? { appCheckSiteKey } : {}),
     };
   } catch {
     return fallback;
@@ -94,6 +180,8 @@ export function saveHybridConfig(
   config: FirebaseHybridConfig,
   storage?: Storage | null,
 ): FirebaseHybridConfig {
+  const debugToken = config.appCheckDebugToken?.trim();
+  const siteKey = config.appCheckSiteKey?.trim();
   const normalized: FirebaseHybridConfig = {
     enabled: Boolean(config.enabled),
     apiKey: config.apiKey.trim(),
@@ -102,11 +190,15 @@ export function saveHybridConfig(
     ...(config.authDomain?.trim() ? { authDomain: config.authDomain.trim() } : {}),
     cloudModel: config.cloudModel.trim() || DEFAULT_CLOUD_MODEL,
     defaultMode: normalizeRoutingMode(config.defaultMode),
+    appCheckMode: normalizeAppCheckMode(config.appCheckMode),
+    ...(debugToken ? { appCheckDebugToken: debugToken } : {}),
+    ...(siteKey ? { appCheckSiteKey: siteKey } : {}),
   };
   const target = storage === undefined ? resolveDefaultStorage() : storage;
   if (target) {
     target.setItem(HYBRID_CONFIG_STORAGE_KEY, JSON.stringify(normalized));
   }
+  dispatchHybridEvent(HYBRID_CONFIG_EVENT);
   return normalized;
 }
 
@@ -114,6 +206,7 @@ export function saveHybridConfig(
 export function clearHybridConfig(storage?: Storage | null): void {
   const target = storage === undefined ? resolveDefaultStorage() : storage;
   target?.removeItem(HYBRID_CONFIG_STORAGE_KEY);
+  dispatchHybridEvent(HYBRID_CONFIG_EVENT);
 }
 
 /** Returns true only when hybrid inference is explicitly enabled and Firebase keys are present. */
@@ -218,6 +311,7 @@ export function appendHybridTelemetry(
   if (target) {
     target.setItem(HYBRID_TELEMETRY_STORAGE_KEY, JSON.stringify(next));
   }
+  dispatchHybridEvent(HYBRID_TELEMETRY_EVENT);
   return next;
 }
 
@@ -225,6 +319,7 @@ export function appendHybridTelemetry(
 export function clearHybridTelemetry(storage?: Storage | null): void {
   const target = storage === undefined ? resolveDefaultStorage() : storage;
   target?.removeItem(HYBRID_TELEMETRY_STORAGE_KEY);
+  dispatchHybridEvent(HYBRID_TELEMETRY_EVENT);
 }
 
 /** Computes aggregate hit-rate, latency, and token-savings metrics from telemetry records. */

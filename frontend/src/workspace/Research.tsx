@@ -8,6 +8,7 @@ import { ResearchResult } from "./ResearchResult";
 import { OpenResearchSource, ResearchListing, ResearchResult as Result, researchErrorCopy } from "./ResearchTypes";
 import { useUiLanguage } from "./uiLanguage";
 import { WorkspaceAiResearchPanel } from "./WorkspaceAiWidgets";
+import { ResearchHybridAiPanel } from "./hybridAi";
 
 export function Research({ onOpen, handoffSeq }: { onOpen: OpenResearchSource; handoffSeq?: number }) {
   const { t, language } = useUiLanguage();
@@ -99,6 +100,7 @@ export function Research({ onOpen, handoffSeq }: { onOpen: OpenResearchSource; h
   );
   return <div className="research-stack">
     {!creating && !activeId && !comparison && <WorkspaceAiResearchPanel onOpen={onOpen} handoffSeq={handoffSeq} onAiReady={() => setAiReady(true)} />}
+    {!creating && !activeId && !comparison && <ResearchHybridAiPanel onOpen={onOpen} />}
     {!collapseLegacyBuilder && <p className="hint">{t("Research uses only your existing library. No web exploration or model call.")}</p>}
     {!creating && !collapseLegacyBuilder && <div className="button-row">
       <button className="button button-primary" disabled={busy} onClick={newResearch}>{t("New Research")}</button>

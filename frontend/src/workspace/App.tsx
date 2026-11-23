@@ -66,6 +66,11 @@ import {
   WorkspaceVideoAiBriefCard,
   compareContentNewestFirst,
 } from "./WorkspaceAiWidgets";
+import {
+  ContentHybridAiPanel,
+  HybridAiSettingsPanel,
+  type EvidenceChunkInput,
+} from "./hybridAi";
 
 type Page =
   | "Home"
@@ -6038,6 +6043,51 @@ function ContentDetailPanel(
           );
         })()}
       </Panel>
+      {(() => {
+        const videoDisplayTitle = data.video.title ?? data.video.video_id;
+        const hybridEvidenceChunks: EvidenceChunkInput[] =
+          loadedEvidence.length > 0
+            ? loadedEvidence.slice(0, 12).map((ev, index) => ({
+                id: `E${index + 1}`,
+                videoTitle: videoDisplayTitle,
+                timestamp:
+                  ev.locator_type === "TEXT_RANGE"
+                    ? textLineRange(ev.start_line, ev.end_line, t)
+                    : ev.start_ms !== null
+                      ? timestampRange(ev.start_ms, ev.end_ms)
+                      : undefined,
+                text: cleanCaptionText(ev.original_excerpt).text,
+              }))
+            : transcript.timed_segments?.length
+              ? transcript.timed_segments.slice(0, 12).map((seg, index) => ({
+                  id: `E${index + 1}`,
+                  videoTitle: videoDisplayTitle,
+                  timestamp: timestampRange(seg.start_ms, seg.end_ms),
+                  text: seg.text,
+                }))
+              : transcript.text
+                ? [
+                    {
+                      id: "E1",
+                      videoTitle: videoDisplayTitle,
+                      text: transcript.text.slice(0, 3500),
+                    },
+                  ]
+                : [];
+        const defaultHybridNote =
+          data.obsidian_markdown?.trim() ||
+          aiBrief?.obsidian_markdown?.trim() ||
+          note?.summary?.trim() ||
+          "";
+        return (
+          <ContentHybridAiPanel
+            videoId={data.video.video_id}
+            videoTitle={videoDisplayTitle}
+            evidenceChunks={hybridEvidenceChunks}
+            defaultNoteText={defaultHybridNote}
+          />
+        );
+      })()}
       <Panel id="section-summary" icon="file-text" title={data.video.provider === "LOCAL" || isBilibili ? "Summary" : "Summary / Video Notes"}>
         {note?.status === "AVAILABLE"
           ? (() => {
@@ -9343,6 +9393,7 @@ function Settings({ refresh }: { refresh: number }) {
           <>
             {overviewPanel}
             <WorkspaceAiSettingsPanel id="settings-models" initial={settings.data.workspace_ai} />
+            <HybridAiSettingsPanel />
             <details
               id="settings-legacy-diagnostics"
               className="settings-advanced legacy-model-diagnostics"
@@ -9370,6 +9421,7 @@ function Settings({ refresh }: { refresh: number }) {
             {overviewPanel}
             {legacyModelsPanel}
             <WorkspaceAiSettingsPanel initial={settings.data.workspace_ai} />
+            <HybridAiSettingsPanel />
             <LocalIntelligenceSetup />
             <TranscriptionSetup />
           </>
