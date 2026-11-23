@@ -2,6 +2,7 @@ import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/re
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { UiLanguageProvider } from "../uiLanguage";
 import {
+  DEFAULT_CLOUD_MODEL,
   clearHybridConfig,
   clearHybridTelemetry,
   loadHybridConfig,
@@ -28,7 +29,7 @@ const readyConfig = {
   apiKey: "AIzaReadyKey123",
   projectId: "intelligence-hybrid-2026",
   appId: "1:123456:web:abcdef",
-  cloudModel: "gemini-2.5-flash",
+  cloudModel: DEFAULT_CLOUD_MODEL,
   defaultMode: "prefer_on_device" as const,
   appCheckMode: "debug" as const,
   appCheckDebugToken: "dbg-token-001",

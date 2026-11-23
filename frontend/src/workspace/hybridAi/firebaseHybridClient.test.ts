@@ -78,6 +78,7 @@ describe("hybridAi storage & snippet parser", () => {
     const cfg = getDefaultHybridConfig();
     expect(cfg.enabled).toBe(false);
     expect(cfg.defaultMode).toBe("prefer_on_device");
+    expect(DEFAULT_CLOUD_MODEL).toBe("gemini-3.8-flash");
     expect(cfg.cloudModel).toBe(DEFAULT_CLOUD_MODEL);
     expect(isHybridConfigReady(cfg)).toBe(false);
   });
