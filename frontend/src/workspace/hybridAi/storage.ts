@@ -11,7 +11,7 @@ export const HYBRID_TELEMETRY_STORAGE_KEY = "yia.hybrid-ai.telemetry.v1";
 export const HYBRID_CONFIG_EVENT = "yia:hybrid-config-changed";
 export const HYBRID_TELEMETRY_EVENT = "yia:hybrid-telemetry-changed";
 export const HYBRID_TELEMETRY_MAX_RECORDS = 50;
-export const DEFAULT_CLOUD_MODEL = "gemini-3.8-flash";
+export const DEFAULT_CLOUD_MODEL = "gemini-3.5-flash-lite";
 
 const VALID_MODES: readonly HybridRoutingMode[] = [
   "prefer_on_device",
