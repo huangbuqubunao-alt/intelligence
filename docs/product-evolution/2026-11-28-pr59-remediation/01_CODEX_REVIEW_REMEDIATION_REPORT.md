@@ -1,4 +1,4 @@
-# Intelligence · PR #59 独立终审整改交付报告（Round 6 Ready）
+# Intelligence · PR #59 独立终审整改交付报告（Round 7 Ready）
 
 - **目标分支**：`antigravity/autonomous-product-evolution-wave8-20261127`（[PR #59](https://github.com/huangbuqubunao-alt/intelligence/pull/59)，保持 Draft）
 - **仓库 `main` 基线**：`f7b97134a9fafd3e8e447851a4237bdc66f7e60e`（全程未修改）
@@ -7,7 +7,11 @@
 - **Round 3 基线**：代码 `2b0c4d6b40856a89fed7d4c21c2f1b837db1f574` · 交付 `8618ae53d6f46fdbbfc5bd69bd6683f346331c30`
 - **Round 4 基线**：代码 `a31b0bdcbce9b8af52fe2f31ea0944b5520c2184` · 交付 `1afe92dd50481c93982b9003a54f0bc2af9a440f`
 - **Round 5 基线**：代码 `280b73bdac3bef5d76dba67474dfef0826d0c01d` · 交付 `4ad21c73d8e0c09b1d3af3611fa5b0680c68cec0`
-- **最新已验证代码基线（`VERIFIED_CODE_SHA_R6`）**：`1ec2e4855453094f4ddd01ff56a5e8cf3cfdfbef`
+- **Round 6 基线**：代码 `1ec2e4855453094f4ddd01ff56a5e8cf3cfdfbef` · 交付 `f1d8f17afa9ed65b7c0f976b320d92922df0ab95`
+- **最新已验证代码基线（`VERIFIED_CODE_SHA_R7`）**：`94657ac2bdf16b6f5a5cbcf4b604037adacc8d57`
+- **实机证据归档（仓库内直接访问）**：
+  - [PR59-round6-evidence.zip](evidence/PR59-round6-evidence.zip)
+  - [PR59-round7-evidence.zip](evidence/PR59-round7-evidence.zip)
 - **日期**：2026-11-29（Asia/Shanghai，最终裁决待独立 Reviewer 核定）
 
 ---
@@ -80,12 +84,15 @@
 
 ---
 
-## 七、最新全量验证证据（均运行于 `VERIFIED_CODE_SHA_R6 = 1ec2e485`）
+## 七、第七轮单点收口（针对 Codex Round 6 `B+ / HOLD` 唯一剩余项 `R6-P1-01`）
 
-- **前端构建与静态检查**：`npx tsc --noEmit` 0 错误；`vite v5.4.19` 生产构建 `897ms` 通过。
-- **前端自动化测试全集**：`npx vitest run --poolOptions.forks.minForks=1 --poolOptions.forks.maxForks=3` → **102/102 测试文件、1380/1380 用例全部通过（`70.45s`）**。
-- **后端静态检查与定向集成回归**：
-  - `uv lock --check`（107 packages）、`ruff check src tests scripts`（All checks passed）、`mypy src`（138 source files 0 error）、`scripts/ci_test_manifest.py verify`（`7401 collected / 7190 runnable`）；
-  - 定向集成回归（`test_public_beta_demo_showcase.py` + `test_research_lite.py`）：**16 passed in 58.15s**（全量后端以本轮推送后的 GitHub Actions 14/14 远端流水线为准）。
-- **真实 Chrome 实机验收**（`http://127.0.0.1:18799/` Showcase Demo 生产产物直连）：
-  - 直接使用 Codex 第四轮 `PR59-round4-evidence.zip` 实测 `repro-selection/` 混选拒写（0/0）、`downloads/single/` 与 `downloads/revision/` 正反序恢复精确匹配原稿 SHA-256（`f0b73dfe...` / `86105997...`）、新版同日同源双批次导出文件名不重（`-11dcfe5a-` / `-ccd3270c-`）且混选拒写、普通记录+不完整分段整批拒写、缺卷拒写、首段指纹删除/篡改拒写，以及非空库执行 8 项失败导入后前后全 `localStorage` 快照逐字节完全一致（`81d24afc...`）；全程 `0` 控制台错误、`0` 页面异常、`0` HTTP ≥ 400 请求。
+1. **修复前独立复现（基线 `f1d8f17a`）**：
+   - 同批次同时包含分段笔记（`big-note`）与分段常用视图（`big-view`），删除所有分卷的 `export_batch_id`，删除全部笔记分段的 `full_length` 与 `full_fingerprint`（保留视图分段的完整性字段）并篡改 `note_segments[0].text_segment`（前缀改为 `TAMPERED!`）。
+   - 未修复代码未抛出异常且进入 Phase 2 完成持久化（`importedNotes: 1, importedViews: 1`，损坏笔记落盘 SHA-256 与原文不一致）。完整复现输出见 `PR59-round7-evidence.zip` 内 `repro_before_fix.json`。
+2. **精确修复方案（仅改 `studyWorkspaceSnapshot.ts` 与 `CodexPR59Remediation.test.tsx`）**：
+   - 将 `requiresIntegrity` 从单组内计算提升至 **`batchKey` 全批次统一计算**：只要同批次中任意分卷携带 `export_batch_id`，或者任意笔记分段/常用视图分段保留 `full_length` 或 `full_fingerprint`，则整个批次全部笔记与视图分段组一律强制进行完整校验。
+   - 仅当整个批次完全不含 `export_batch_id` 且全部分段均不含任何完整性字段时，才允许进入纯历史无校验兼容路径。
+3. **Round 7 全量验证证据（运行于 `VERIFIED_CODE_SHA_R7 = 94657ac2bdf16b6f5a5cbcf4b604037adacc8d57`）**：
+   - `npx tsc --noEmit` 0 错误；`vite v5.4.19` 生产构建 `953ms` 通过；
+   - `npx vitest run --poolOptions.forks.minForks=1 --poolOptions.forks.maxForks=2` → **102/102 测试文件、1,381/1,381 用例全部通过（`93.11s`）**（含 `R6-P1-01` 笔记全剥离+视图保留、视图全剥离+笔记保留、双笔记仅一组剥离、纯历史正反序恢复、空库与非空库逐字节一致及独立单文件合并）；
+   - 真实 Google Chrome（`http://127.0.0.1:18799/` Showcase Demo）完成实机复验（记录见 [PR59-round7-evidence.zip](evidence/PR59-round7-evidence.zip)）：空库及非空库（`fc152b9f...`）执行上述反例均整体拒写且 `localStorage` 逐字节不变，纯历史单篇反序 SHA-256（`f0b73dfe...`）及独立单文件合并均正常通过；`0` 控制台错误、`0` 页面异常、`0` HTTP ≥ 400。
