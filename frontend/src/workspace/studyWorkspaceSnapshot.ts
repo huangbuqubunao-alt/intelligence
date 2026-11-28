@@ -838,10 +838,24 @@ export function importStudyWorkspaceSnapshotPayloads(
     }
   }
 
+  // Compute integrity requirement strictly at the batchKey level across all volumes, note segments, and view segments:
+  // a batch may fall back to legacy no-checksum mode ONLY if zero files carry export_batch_id AND zero segments carry integrity fields.
+  const batchRequiresIntegrity = new Set<string>();
+  for (const pf of parsedFiles) {
+    if (
+      pf.hasExportBatchId ||
+      pf.noteSegments.some((seg) => hasOwnIntegrityField(seg)) ||
+      pf.viewSegments.some((seg) => hasOwnIntegrityField(seg))
+    ) {
+      batchRequiresIntegrity.add(pf.batchKey);
+    }
+  }
+
   // Group segmented notes & views strictly by (batchKey, id) so segments across distinct exports can never stitch
   const noteSegGroups = new Map<
     string,
     {
+      batchKey: string;
       videoId: string;
       entries: Array<{ seg: SnapshotNoteSegment; fileName: string; hasExportBatchId: boolean }>;
     }
@@ -849,6 +863,7 @@ export function importStudyWorkspaceSnapshotPayloads(
   const viewSegGroups = new Map<
     string,
     {
+      batchKey: string;
       viewId: string;
       entries: Array<{ seg: SnapshotSavedViewSegment; fileName: string; hasExportBatchId: boolean }>;
     }
@@ -857,6 +872,7 @@ export function importStudyWorkspaceSnapshotPayloads(
     for (const seg of pf.noteSegments) {
       const groupKey = `${pf.batchKey}::${seg.video_id}`;
       const existing = noteSegGroups.get(groupKey) ?? {
+        batchKey: pf.batchKey,
         videoId: seg.video_id,
         entries: [],
       };
@@ -866,6 +882,7 @@ export function importStudyWorkspaceSnapshotPayloads(
     for (const seg of pf.viewSegments) {
       const groupKey = `${pf.batchKey}::${seg.view.id}`;
       const existing = viewSegGroups.get(groupKey) ?? {
+        batchKey: pf.batchKey,
         viewId: seg.view.id,
         entries: [],
       };
@@ -875,7 +892,7 @@ export function importStudyWorkspaceSnapshotPayloads(
   }
 
   const reassembledNotes: Record<string, PersonalNote> = {};
-  for (const { videoId, entries } of noteSegGroups.values()) {
+  for (const { batchKey, videoId, entries } of noteSegGroups.values()) {
     const total = entries[0].seg.total_segments;
     const byIdx = new Map<
       number,
@@ -897,9 +914,7 @@ export function importStudyWorkspaceSnapshotPayloads(
       });
     }
 
-    const requiresIntegrity =
-      entries.some((e) => e.hasExportBatchId) ||
-      entries.some((e) => hasOwnIntegrityField(e.seg));
+    const requiresIntegrity = batchRequiresIntegrity.has(batchKey);
 
     let expectedLen: number | undefined;
     let expectedFp: string | undefined;
@@ -971,7 +986,7 @@ export function importStudyWorkspaceSnapshotPayloads(
   }
 
   const reassembledViews: SavedContentView[] = [];
-  for (const { entries } of viewSegGroups.values()) {
+  for (const { batchKey, entries } of viewSegGroups.values()) {
     const total = entries[0].seg.total_segments;
     const byIdx = new Map<
       number,
@@ -993,9 +1008,7 @@ export function importStudyWorkspaceSnapshotPayloads(
       });
     }
 
-    const requiresIntegrity =
-      entries.some((e) => e.hasExportBatchId) ||
-      entries.some((e) => hasOwnIntegrityField(e.seg));
+    const requiresIntegrity = batchRequiresIntegrity.has(batchKey);
 
     let expectedLen: number | undefined;
     let expectedFp: string | undefined;

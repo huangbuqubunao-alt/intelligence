@@ -1634,4 +1634,200 @@ describe("Codex PR #59 Remediation (P1-01..P1-04, P2-01..P2-09, P3-01)", () => {
       }
     }
   });
+
+  it("Round 7 R6-P1-01: enforces requiresIntegrity at batchKey level across all note/view segment groups in the same batch while keeping pure legacy restore & standalone multi-file merge intact", () => {
+    const backing = new Map<string, string>();
+    const storageProto = Object.getPrototypeOf(window.localStorage) as Storage;
+    vi.spyOn(storageProto, "getItem").mockImplementation((k: string) => backing.get(k) ?? null);
+    vi.spyOn(storageProto, "setItem").mockImplementation((k: string, v: string) => {
+      backing.set(k, String(v));
+    });
+    vi.spyOn(storageProto, "removeItem").mockImplementation((k: string) => {
+      backing.delete(k);
+    });
+    vi.spyOn(storageProto, "clear").mockImplementation(() => {
+      backing.clear();
+    });
+
+    const snapEntries = () =>
+      Array.from(backing.entries()).sort(([a], [b]) => a.localeCompare(b));
+
+    const noteA = "A".repeat(200_000);
+    const noteB = "B".repeat(200_000);
+    const viewQ = "Q".repeat(200_000);
+    savePersonalNote("note-a", { text: noteA, tags: ["alpha"] });
+    savePersonalNote("note-b", { text: noteB, tags: ["beta"] });
+    saveContentView({
+      name: "Segmented View",
+      searchQuery: viewQ,
+      providerFilter: "ALL",
+      bucketFilter: "ALL",
+      topicFilter: "ALL",
+      channelFilter: "ALL",
+      tagFilter: "ALL",
+    });
+
+    const parts = exportStudyWorkspaceSnapshotParts({ maxBytes: 120_000 });
+    expect(parts.length).toBeGreaterThanOrEqual(6);
+
+    const buildMutatedPayloads = (
+      mutator: (parsedParts: Array<Record<string, unknown>>) => void,
+    ) => {
+      const cloned = parts.map((p) => JSON.parse(p.json) as Record<string, unknown>);
+      for (const obj of cloned) {
+        delete obj.export_batch_id;
+      }
+      mutator(cloned);
+      return cloned.map((obj, idx) => ({
+        name: `r7-part-${idx + 1}.json`,
+        rawJson: JSON.stringify(obj),
+      }));
+    };
+
+    const assertRejectsUnchanged = (payloads: Array<{ name: string; rawJson: string }>) => {
+      // 1) Empty store stays completely empty
+      localStorage.clear();
+      expect(() => importStudyWorkspaceSnapshotPayloads(payloads)).toThrow(
+        "CORRUPTED_SEGMENT_CHECKSUM",
+      );
+      expect(snapEntries()).toEqual([]);
+
+      // 2) Pre-seeded non-empty store stays byte-for-byte identical
+      backing.set("yia.ui-language", "zh-CN");
+      savePersonalNote("existing-r7", { text: "Original untouched note", tags: ["keep"] });
+      saveContentView({
+        name: "Original View",
+        searchQuery: "keep-me",
+        providerFilter: "ALL",
+        bucketFilter: "STARRED",
+        topicFilter: "ALL",
+        channelFilter: "ALL",
+        tagFilter: "ALL",
+      });
+      const before = snapEntries();
+      expect(() => importStudyWorkspaceSnapshotPayloads(payloads)).toThrow(
+        "CORRUPTED_SEGMENT_CHECKSUM",
+      );
+      expect(snapEntries()).toEqual(before);
+    };
+
+    // Counterexample 1: All note segments stripped & note-a tampered, while view segments retain integrity fields (export_batch_id deleted everywhere)
+    assertRejectsUnchanged(
+      buildMutatedPayloads((cloned) => {
+        for (const obj of cloned) {
+          const segs = obj.note_segments as Array<Record<string, unknown>> | undefined;
+          if (!Array.isArray(segs)) continue;
+          for (const seg of segs) {
+            delete seg.full_length;
+            delete seg.full_fingerprint;
+            if (seg.video_id === "note-a" && seg.segment_index === 1) {
+              seg.text_segment = `TAMPERED!${String(seg.text_segment).slice(9)}`;
+            }
+          }
+        }
+      }),
+    );
+
+    // Counterexample 2: All view segments stripped & view search_query tampered, while note segments retain integrity fields (export_batch_id deleted everywhere)
+    assertRejectsUnchanged(
+      buildMutatedPayloads((cloned) => {
+        for (const obj of cloned) {
+          const vSegs = obj.saved_view_segments as Array<Record<string, unknown>> | undefined;
+          if (!Array.isArray(vSegs)) continue;
+          for (const seg of vSegs) {
+            delete seg.full_length;
+            delete seg.full_fingerprint;
+            if (seg.segment_index === 1) {
+              seg.search_query_segment = `TAMPERED!${String(seg.search_query_segment).slice(9)}`;
+            }
+          }
+        }
+      }),
+    );
+
+    // Counterexample 3: Two note groups in same batch — strip ONLY note-a (and tamper it) while note-b retains integrity fields (also strip views -> only note-b keeps integrity)
+    assertRejectsUnchanged(
+      buildMutatedPayloads((cloned) => {
+        for (const obj of cloned) {
+          const segs = obj.note_segments as Array<Record<string, unknown>> | undefined;
+          if (Array.isArray(segs)) {
+            for (const seg of segs) {
+              if (seg.video_id === "note-a") {
+                delete seg.full_length;
+                delete seg.full_fingerprint;
+                if (seg.segment_index === 1) {
+                  seg.text_segment = `TAMPERED!${String(seg.text_segment).slice(9)}`;
+                }
+              }
+            }
+          }
+          const vSegs = obj.saved_view_segments as Array<Record<string, unknown>> | undefined;
+          if (Array.isArray(vSegs)) {
+            for (const seg of vSegs) {
+              delete seg.full_length;
+              delete seg.full_fingerprint;
+            }
+          }
+        }
+      }),
+    );
+
+    // Regression 4: Pure legacy Round 4 format (zero export_batch_id and zero full_length/full_fingerprint across entire batch) restores fwd & rev cleanly
+    const pureLegacy = buildMutatedPayloads((cloned) => {
+      for (const obj of cloned) {
+        const segs = obj.note_segments as Array<Record<string, unknown>> | undefined;
+        if (Array.isArray(segs)) {
+          for (const seg of segs) {
+            delete seg.full_length;
+            delete seg.full_fingerprint;
+          }
+        }
+        const vSegs = obj.saved_view_segments as Array<Record<string, unknown>> | undefined;
+        if (Array.isArray(vSegs)) {
+          for (const seg of vSegs) {
+            delete seg.full_length;
+            delete seg.full_fingerprint;
+          }
+        }
+      }
+    });
+
+    for (const ordered of [pureLegacy, [...pureLegacy].reverse()]) {
+      localStorage.clear();
+      const restored = importStudyWorkspaceSnapshotPayloads(ordered);
+      expect(restored.importedNotes).toBe(2);
+      expect(restored.importedViews).toBe(1);
+      expect(computeTextFingerprint(readPersonalNote("note-a")?.text ?? "")).toBe(
+        computeTextFingerprint(noteA),
+      );
+      expect(computeTextFingerprint(readPersonalNote("note-b")?.text ?? "")).toBe(
+        computeTextFingerprint(noteB),
+      );
+      expect(computeTextFingerprint(readSavedContentViews()[0]?.searchQuery ?? "")).toBe(
+        computeTextFingerprint(viewQ),
+      );
+    }
+
+    // Regression 5: Independent standalone single-file backups merge cleanly without regression
+    localStorage.clear();
+    const standaloneOne = JSON.stringify({
+      version: 2,
+      export_batch_id: "r7-standalone-1",
+      notes: { s1: { text: "S1", tags: [], updatedAt: "2026-11-28T10:00:00Z" } },
+      saved_views: [],
+    });
+    const standaloneTwo = JSON.stringify({
+      version: 2,
+      export_batch_id: "r7-standalone-2",
+      notes: { s2: { text: "S2", tags: [], updatedAt: "2026-11-28T10:05:00Z" } },
+      saved_views: [],
+    });
+    const mergedStandalone = importStudyWorkspaceSnapshotPayloads([
+      { name: "s1.json", rawJson: standaloneOne },
+      { name: "s2.json", rawJson: standaloneTwo },
+    ]);
+    expect(mergedStandalone.importedNotes).toBe(2);
+    expect(readPersonalNote("s1")?.text).toBe("S1");
+    expect(readPersonalNote("s2")?.text).toBe("S2");
+  });
 });
