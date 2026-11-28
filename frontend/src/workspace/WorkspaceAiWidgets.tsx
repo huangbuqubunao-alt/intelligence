@@ -25,6 +25,7 @@ import {
   readAllPersonalNotes,
 } from "./personalNotes";
 import {
+  buildStudySnapshotPartFilename,
   exportStudyWorkspaceSnapshotParts,
   importStudyWorkspaceSnapshotPayloads,
   SnapshotImportFileError,
@@ -5682,16 +5683,13 @@ export function WorkspaceAiSettingsPanel({
     setPersonalNoteCount(count);
     setSavedViewCount(viewCount);
     const stamp = new Date().toISOString().slice(0, 10);
-    const wrapped = parts.map((part) => {
-      const batchTag = part.exportBatchId.replace(/[^A-Za-z0-9]/g, "").slice(0, 6) || "batch";
-      return {
-        filename:
-          part.totalParts === 1
-            ? `intelligence-personal-notes-${stamp}.json`
-            : `intelligence-personal-notes-${stamp}-${batchTag}-part-${part.partIndex}-of-${part.totalParts}.json`,
-        part,
-      };
-    });
+    const wrapped = parts.map((part) => ({
+      filename: buildStudySnapshotPartFilename(part, {
+        prefix: "intelligence-personal-notes",
+        dateStamp: stamp,
+      }),
+      part,
+    }));
     setExportedSnapshotParts(wrapped.length > 1 ? wrapped : []);
     wrapped.forEach(({ filename, part }, idx) => {
       if (idx === 0) {
@@ -5868,11 +5866,45 @@ export function WorkspaceAiSettingsPanel({
         );
         return;
       }
+      if (err instanceof SnapshotImportFileError && err.code === "MISSING_SNAPSHOT_PARTS") {
+        const missingList = err.missingPartIndices?.join("、") ?? "";
+        const missingListEn = err.missingPartIndices?.join(", ") ?? "";
+        const expectedLabel = err.expectedTotalParts ? `共 ${err.expectedTotalParts} 卷` : "多卷备份";
+        const expectedLabelEn = err.expectedTotalParts ? `of ${err.expectedTotalParts}` : "in batch";
+        setNotesBackupError(
+          zh
+            ? `未能导入个人笔记：检测到缺少第 ${missingList} 卷（${expectedLabel}），本次导入已整体中止，本机原有数据未受影响。请同时全选该批次的全部分卷文件后重试。`
+            : `Could not import personal notes: missing volume(s) ${missingListEn} (${expectedLabelEn}). Import was aborted and local data was not modified. Select all volumes from the same export together.`,
+        );
+        return;
+      }
+      if (err instanceof SnapshotImportFileError && err.code === "INCOMPLETE_SEGMENTED_ENTRY") {
+        setNotesBackupError(
+          zh
+            ? `未能导入个人笔记：分段长记录缺少必要片段（${err.fileName || "所选分卷"}），本次导入已整体中止，本机原有数据未受影响。请全选同一批次导出的全部分卷后重试。`
+            : `Could not import personal notes: segmented entry is missing required segment(s) (${err.fileName || "selected file"}). Import was aborted and local data was not modified.`,
+        );
+        return;
+      }
+      if (
+        err instanceof SnapshotImportFileError &&
+        (err.code === "INVALID_SEGMENT_STRUCTURE" ||
+          err.code === "CONFLICTING_SEGMENT_METADATA" ||
+          err.code === "INVALID_SNAPSHOT_PART_METADATA" ||
+          err.code === "DUPLICATE_SNAPSHOT_PART")
+      ) {
+        setNotesBackupError(
+          zh
+            ? `未能导入个人笔记：文件「${err.fileName || "所选分卷"}」存在非法或相互矛盾的分段/分卷元数据，本次导入已整体中止，本机原有数据未受影响。`
+            : `Could not import personal notes: invalid or conflicting segment/volume metadata in "${err.fileName || "selected file"}". Import was aborted and local data was not modified.`,
+        );
+        return;
+      }
       if (err instanceof SnapshotImportFileError && err.code === "CORRUPTED_SEGMENT_CHECKSUM") {
         setNotesBackupError(
           zh
-            ? `未能导入个人笔记：分段记录校验失败（${err.fileName || "所选分卷"} 内容已损坏或缺失对应片段），本次导入已整体中止，本机原有数据未受影响。`
-            : `Could not import personal notes: segmented entry checksum verification failed (${err.fileName || "selected file"}). Import was aborted and local data was not modified.`,
+            ? `未能导入个人笔记：分段记录完整性校验失败或缺失校验字段（${err.fileName || "所选分卷"}），本次导入已整体中止，本机原有数据未受影响。`
+            : `Could not import personal notes: segmented entry integrity check failed or required checksum fields are missing (${err.fileName || "selected file"}). Import was aborted and local data was not modified.`,
         );
         return;
       }

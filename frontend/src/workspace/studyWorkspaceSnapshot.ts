@@ -61,12 +61,21 @@ export class SnapshotImportFileError extends Error {
   readonly fileName: string;
   readonly code: string;
   readonly batchCount?: number;
+  readonly missingPartIndices?: number[];
+  readonly expectedTotalParts?: number | null;
 
-  constructor(code: string, fileName = "", batchCount?: number) {
+  constructor(
+    code: string,
+    fileName = "",
+    batchCount?: number,
+    details?: { missingPartIndices?: number[]; expectedTotalParts?: number | null },
+  ) {
     super(code);
     this.code = code;
     this.fileName = fileName;
     this.batchCount = batchCount;
+    this.missingPartIndices = details?.missingPartIndices;
+    this.expectedTotalParts = details?.expectedTotalParts;
   }
 }
 
@@ -86,11 +95,51 @@ export function computeTextFingerprint(text: string): string {
   return `${h1.toString(16).padStart(8, "0")}:${h2.toString(16).padStart(8, "0")}:${text.length}`;
 }
 
+let fallbackBatchSeq = 0;
+
 function generateExportBatchId(): string {
   if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
     return crypto.randomUUID();
   }
-  return `batch_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
+  fallbackBatchSeq = (fallbackBatchSeq + 1) >>> 0;
+  const seqTag = fallbackBatchSeq.toString(36).padStart(2, "0");
+  const nowTag = Date.now().toString(36);
+  if (typeof crypto !== "undefined" && typeof crypto.getRandomValues === "function") {
+    const bytes = new Uint8Array(8);
+    crypto.getRandomValues(bytes);
+    const randHex = Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+    return `${randHex}-${nowTag}-${seqTag}`;
+  }
+  const randA = Math.floor(Math.random() * 0x100000000)
+    .toString(36)
+    .padStart(6, "0");
+  const randB = Math.floor(Math.random() * 0x100000000)
+    .toString(36)
+    .padStart(6, "0");
+  return `${randA}${randB}-${nowTag}-${seqTag}`;
+}
+
+export function formatExportBatchTag(exportBatchId: string): string {
+  const normalized = exportBatchId.trim();
+  if (!normalized) return "batch000";
+  const [h1, h2] = computeTextFingerprint(normalized).split(":");
+  return `${h1.slice(0, 4)}${h2.slice(0, 4)}`;
+}
+
+export function buildStudySnapshotPartFilename(
+  part: Pick<StudyWorkspaceSnapshotPart, "partIndex" | "totalParts" | "exportBatchId">,
+  options: {
+    prefix?: "intelligence-personal-notes" | "intelligence-study-snapshot";
+    dateStamp?: string;
+  } = {},
+): string {
+  const prefix = options.prefix ?? "intelligence-personal-notes";
+  const stamp = options.dateStamp ?? new Date().toISOString().slice(0, 10);
+  const batchTag = formatExportBatchTag(part.exportBatchId);
+  if (part.totalParts <= 1) {
+    return `${prefix}-${stamp}-${batchTag}.json`;
+  }
+  return `${prefix}-${stamp}-${batchTag}-part-${part.partIndex}-of-${part.totalParts}.json`;
 }
 
 function splitStringByUtf8Budget(text: string, maxSegmentJsonBytes: number): string[] {
@@ -537,20 +586,56 @@ export function exportStudyWorkspaceSnapshotJson(): string {
   );
 }
 
+function isValidFullLength(v: unknown): v is number {
+  return typeof v === "number" && Number.isInteger(v) && Number.isFinite(v) && v >= 0;
+}
+
+function isValidFullFingerprint(v: unknown): v is string {
+  return typeof v === "string" && /^[0-9a-f]{8}:[0-9a-f]{8}:(0|[1-9][0-9]*)$/.test(v);
+}
+
+function hasOwnIntegrityField(seg: object): boolean {
+  return (
+    Object.prototype.hasOwnProperty.call(seg, "full_length") ||
+    Object.prototype.hasOwnProperty.call(seg, "full_fingerprint")
+  );
+}
+
+function stableViewMetaKey(view: Record<string, unknown>): string {
+  const keys = Object.keys(view).sort();
+  const normalized: Record<string, unknown> = {};
+  for (const k of keys) {
+    normalized[k] = view[k];
+  }
+  return JSON.stringify(normalized);
+}
+
 function isValidNoteSegment(raw: unknown): raw is SnapshotNoteSegment {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return false;
   const o = raw as Record<string, unknown>;
-  return (
-    typeof o.video_id === "string" &&
-    o.video_id.length > 0 &&
-    typeof o.segment_index === "number" &&
-    Number.isInteger(o.segment_index) &&
-    o.segment_index >= 1 &&
-    typeof o.total_segments === "number" &&
-    Number.isInteger(o.total_segments) &&
-    o.total_segments >= o.segment_index &&
-    typeof o.text_segment === "string"
-  );
+  if (
+    typeof o.video_id !== "string" ||
+    o.video_id.length === 0 ||
+    typeof o.segment_index !== "number" ||
+    !Number.isInteger(o.segment_index) ||
+    o.segment_index < 1 ||
+    typeof o.total_segments !== "number" ||
+    !Number.isInteger(o.total_segments) ||
+    o.total_segments < o.segment_index ||
+    typeof o.text_segment !== "string"
+  ) {
+    return false;
+  }
+  if (
+    o.tags !== undefined &&
+    (!Array.isArray(o.tags) || o.tags.some((tag) => typeof tag !== "string"))
+  ) {
+    return false;
+  }
+  if (o.updatedAt !== undefined && typeof o.updatedAt !== "string") {
+    return false;
+  }
+  return true;
 }
 
 function isValidViewSegment(raw: unknown): raw is SnapshotSavedViewSegment {
@@ -593,10 +678,11 @@ export function importStudyWorkspaceSnapshotPayloads(
     throw new SnapshotImportFileError("EMPTY_STUDY_SNAPSHOT_LIST");
   }
 
-  // Phase 1: Parse and validate EVERY file atomically & enforce export-batch isolation before writing localStorage
+  // Phase 1: Parse and validate EVERY file, volume set, segment structure, and integrity checksum atomically before writing localStorage
   const parsedFiles: Array<{
     fileName: string;
     batchKey: string;
+    hasExportBatchId: boolean;
     obj: Record<string, unknown>;
     notesObj: Record<string, unknown>;
     viewsArr: unknown[];
@@ -605,7 +691,10 @@ export function importStudyWorkspaceSnapshotPayloads(
   }> = [];
 
   const multiPartBatchKeys = new Set<string>();
-  const batchVolumeTrackers = new Map<string, { expectedTotal: number; seen: Set<number> }>();
+  const batchVolumeTrackers = new Map<
+    string,
+    { expectedTotal: number; seen: Set<number>; firstFileName: string }
+  >();
 
   for (let fileIdx = 0; fileIdx < rawFiles.length; fileIdx += 1) {
     const item = rawFiles[fileIdx];
@@ -627,6 +716,16 @@ export function importStudyWorkspaceSnapshotPayloads(
     if (obj.version !== undefined && obj.version !== 1 && obj.version !== 2) {
       throw new SnapshotImportFileError("UNSUPPORTED_STUDY_SNAPSHOT_VERSION", fileName);
     }
+    if (
+      obj.export_batch_id !== undefined &&
+      (typeof obj.export_batch_id !== "string" || obj.export_batch_id.trim().length === 0)
+    ) {
+      throw new SnapshotImportFileError("INVALID_SNAPSHOT_PART_METADATA", fileName);
+    }
+    if (obj.saved_views !== undefined && !Array.isArray(obj.saved_views)) {
+      throw new SnapshotImportFileError("INVALID_STUDY_SNAPSHOT_SHAPE", fileName);
+    }
+
     const notesCandidate = obj.notes;
     if (!notesCandidate || typeof notesCandidate !== "object" || Array.isArray(notesCandidate)) {
       throw new SnapshotImportFileError("MISSING_NOTES_MAP", fileName);
@@ -635,25 +734,53 @@ export function importStudyWorkspaceSnapshotPayloads(
       throw new SnapshotImportFileError("TOO_MANY_PERSONAL_NOTES", fileName);
     }
 
-    const noteSegments = Array.isArray(obj.note_segments)
-      ? obj.note_segments.filter(isValidNoteSegment)
-      : [];
-    const viewSegments = Array.isArray(obj.saved_view_segments)
-      ? obj.saved_view_segments.filter(isValidViewSegment)
-      : [];
+    const noteSegments: SnapshotNoteSegment[] = [];
+    if (obj.note_segments !== undefined) {
+      if (!Array.isArray(obj.note_segments)) {
+        throw new SnapshotImportFileError("INVALID_SEGMENT_STRUCTURE", fileName);
+      }
+      for (const rawSeg of obj.note_segments) {
+        if (!isValidNoteSegment(rawSeg)) {
+          throw new SnapshotImportFileError("INVALID_SEGMENT_STRUCTURE", fileName);
+        }
+        noteSegments.push(rawSeg);
+      }
+    }
 
-    const hasPartMeta =
-      typeof obj.total_parts === "number" &&
-      Number.isInteger(obj.total_parts) &&
-      obj.total_parts > 1 &&
-      typeof obj.part_index === "number" &&
-      Number.isInteger(obj.part_index) &&
-      obj.part_index >= 1 &&
-      obj.part_index <= obj.total_parts;
+    const viewSegments: SnapshotSavedViewSegment[] = [];
+    if (obj.saved_view_segments !== undefined) {
+      if (!Array.isArray(obj.saved_view_segments)) {
+        throw new SnapshotImportFileError("INVALID_SEGMENT_STRUCTURE", fileName);
+      }
+      for (const rawSeg of obj.saved_view_segments) {
+        if (!isValidViewSegment(rawSeg)) {
+          throw new SnapshotImportFileError("INVALID_SEGMENT_STRUCTURE", fileName);
+        }
+        viewSegments.push(rawSeg);
+      }
+    }
+
+    const hasAnyPartField = obj.part_index !== undefined || obj.total_parts !== undefined;
+    if (hasAnyPartField) {
+      const validPartMeta =
+        typeof obj.total_parts === "number" &&
+        Number.isInteger(obj.total_parts) &&
+        obj.total_parts >= 1 &&
+        typeof obj.part_index === "number" &&
+        Number.isInteger(obj.part_index) &&
+        obj.part_index >= 1 &&
+        obj.part_index <= obj.total_parts;
+      if (!validPartMeta) {
+        throw new SnapshotImportFileError("INVALID_SNAPSHOT_PART_METADATA", fileName);
+      }
+    }
+
+    const hasMultiPartMeta = typeof obj.total_parts === "number" && obj.total_parts > 1;
     const isSegmentedFile = noteSegments.length > 0 || viewSegments.length > 0;
     const batchKey = resolveBatchIdentity(obj, fileIdx);
+    const hasExportBatchId = typeof obj.export_batch_id === "string";
 
-    if (hasPartMeta || isSegmentedFile) {
+    if (hasMultiPartMeta || isSegmentedFile) {
       multiPartBatchKeys.add(batchKey);
       if (multiPartBatchKeys.size > 1) {
         throw new SnapshotImportFileError(
@@ -662,15 +789,19 @@ export function importStudyWorkspaceSnapshotPayloads(
           multiPartBatchKeys.size,
         );
       }
-      if (hasPartMeta) {
+      if (hasMultiPartMeta) {
         const totalParts = obj.total_parts as number;
         const partIdx = obj.part_index as number;
         const tracker = batchVolumeTrackers.get(batchKey) ?? {
           expectedTotal: totalParts,
           seen: new Set<number>(),
+          firstFileName: fileName,
         };
         if (tracker.expectedTotal !== totalParts) {
           throw new SnapshotImportFileError("MIXED_SNAPSHOT_EXPORT_BATCHES", fileName, 2);
+        }
+        if (tracker.seen.has(partIdx)) {
+          throw new SnapshotImportFileError("DUPLICATE_SNAPSHOT_PART", fileName);
         }
         tracker.seen.add(partIdx);
         batchVolumeTrackers.set(batchKey, tracker);
@@ -680,6 +811,7 @@ export function importStudyWorkspaceSnapshotPayloads(
     parsedFiles.push({
       fileName,
       batchKey,
+      hasExportBatchId,
       obj,
       notesObj: notesCandidate as Record<string, unknown>,
       viewsArr: Array.isArray(obj.saved_views) ? obj.saved_views : [],
@@ -698,141 +830,235 @@ export function importStudyWorkspaceSnapshotPayloads(
         missingPartIndices.push(idx);
       }
     }
+    if (missingPartIndices.length > 0) {
+      throw new SnapshotImportFileError("MISSING_SNAPSHOT_PARTS", tracker.firstFileName, undefined, {
+        missingPartIndices,
+        expectedTotalParts,
+      });
+    }
   }
 
   // Group segmented notes & views strictly by (batchKey, id) so segments across distinct exports can never stitch
   const noteSegGroups = new Map<
     string,
-    { videoId: string; fileName: string; segs: SnapshotNoteSegment[] }
+    {
+      videoId: string;
+      entries: Array<{ seg: SnapshotNoteSegment; fileName: string; hasExportBatchId: boolean }>;
+    }
   >();
   const viewSegGroups = new Map<
     string,
-    { viewId: string; fileName: string; segs: SnapshotSavedViewSegment[] }
+    {
+      viewId: string;
+      entries: Array<{ seg: SnapshotSavedViewSegment; fileName: string; hasExportBatchId: boolean }>;
+    }
   >();
   for (const pf of parsedFiles) {
     for (const seg of pf.noteSegments) {
       const groupKey = `${pf.batchKey}::${seg.video_id}`;
       const existing = noteSegGroups.get(groupKey) ?? {
         videoId: seg.video_id,
-        fileName: pf.fileName,
-        segs: [],
+        entries: [],
       };
-      existing.segs.push(seg);
+      existing.entries.push({ seg, fileName: pf.fileName, hasExportBatchId: pf.hasExportBatchId });
       noteSegGroups.set(groupKey, existing);
     }
     for (const seg of pf.viewSegments) {
       const groupKey = `${pf.batchKey}::${seg.view.id}`;
       const existing = viewSegGroups.get(groupKey) ?? {
         viewId: seg.view.id,
-        fileName: pf.fileName,
-        segs: [],
+        entries: [],
       };
-      existing.segs.push(seg);
+      existing.entries.push({ seg, fileName: pf.fileName, hasExportBatchId: pf.hasExportBatchId });
       viewSegGroups.set(groupKey, existing);
     }
   }
 
   const reassembledNotes: Record<string, PersonalNote> = {};
-  let incompleteSegmentedNotes = 0;
-  for (const { videoId, fileName, segs } of noteSegGroups.values()) {
-    const total = segs[0].total_segments;
-    const byIdx = new Map<number, SnapshotNoteSegment>();
-    for (const seg of segs) {
-      if (seg.total_segments === total && !byIdx.has(seg.segment_index)) {
-        byIdx.set(seg.segment_index, seg);
+  for (const { videoId, entries } of noteSegGroups.values()) {
+    const total = entries[0].seg.total_segments;
+    const byIdx = new Map<
+      number,
+      { seg: SnapshotNoteSegment; fileName: string; hasExportBatchId: boolean }
+    >();
+    for (const entry of entries) {
+      if (entry.seg.total_segments !== total) {
+        throw new SnapshotImportFileError("CONFLICTING_SEGMENT_METADATA", entry.fileName);
       }
+      if (byIdx.has(entry.seg.segment_index)) {
+        throw new SnapshotImportFileError("CONFLICTING_SEGMENT_METADATA", entry.fileName);
+      }
+      byIdx.set(entry.seg.segment_index, entry);
     }
     if (byIdx.size !== total) {
-      incompleteSegmentedNotes += 1;
-      continue;
+      throw new SnapshotImportFileError("INCOMPLETE_SEGMENTED_ENTRY", entries[0].fileName, undefined, {
+        missingPartIndices,
+        expectedTotalParts,
+      });
     }
+
+    const requiresIntegrity =
+      entries.some((e) => e.hasExportBatchId) ||
+      entries.some((e) => hasOwnIntegrityField(e.seg));
+
+    let expectedLen: number | undefined;
+    let expectedFp: string | undefined;
+    if (requiresIntegrity) {
+      for (let idx = 1; idx <= total; idx += 1) {
+        const entry = byIdx.get(idx);
+        if (!entry) {
+          throw new SnapshotImportFileError("INCOMPLETE_SEGMENTED_ENTRY", entries[0].fileName);
+        }
+        const partSeg = entry.seg;
+        if (
+          !isValidFullLength(partSeg.full_length) ||
+          !isValidFullFingerprint(partSeg.full_fingerprint) ||
+          !partSeg.full_fingerprint.endsWith(`:${partSeg.full_length}`)
+        ) {
+          throw new SnapshotImportFileError("CORRUPTED_SEGMENT_CHECKSUM", entry.fileName);
+        }
+        if (idx === 1) {
+          expectedLen = partSeg.full_length;
+          expectedFp = partSeg.full_fingerprint;
+        } else if (
+          partSeg.full_length !== expectedLen ||
+          partSeg.full_fingerprint !== expectedFp
+        ) {
+          throw new SnapshotImportFileError("CORRUPTED_SEGMENT_CHECKSUM", entry.fileName);
+        }
+      }
+    }
+
     let fullText = "";
-    let tags: string[] = [];
-    let updatedAt = new Date(0).toISOString();
-    let complete = true;
-    const expectedLen = byIdx.get(1)?.full_length;
-    const expectedFp = byIdx.get(1)?.full_fingerprint;
+    const firstSeg = byIdx.get(1)!.seg;
+    const tags: string[] = Array.isArray(firstSeg.tags) ? [...firstSeg.tags] : [];
+    const expectedTagsKey = JSON.stringify(tags);
+    let expectedUpdatedAt: string | null = null;
     for (let idx = 1; idx <= total; idx += 1) {
-      const partSeg = byIdx.get(idx);
-      if (!partSeg) {
-        complete = false;
-        break;
+      const entry = byIdx.get(idx);
+      if (!entry) {
+        throw new SnapshotImportFileError("INCOMPLETE_SEGMENTED_ENTRY", entries[0].fileName);
       }
-      if (
-        (typeof expectedLen === "number" && partSeg.full_length !== expectedLen) ||
-        (typeof expectedFp === "string" && partSeg.full_fingerprint !== expectedFp)
-      ) {
-        throw new SnapshotImportFileError("CORRUPTED_SEGMENT_CHECKSUM", fileName);
-      }
-      fullText += partSeg.text_segment;
-      if (Array.isArray(partSeg.tags) && partSeg.tags.length > 0 && tags.length === 0) {
-        tags = partSeg.tags;
+      const partSeg = entry.seg;
+      if (idx > 1 && Array.isArray(partSeg.tags) && partSeg.tags.length > 0) {
+        if (JSON.stringify(partSeg.tags) !== expectedTagsKey) {
+          throw new SnapshotImportFileError("CONFLICTING_SEGMENT_METADATA", entry.fileName);
+        }
       }
       if (partSeg.updatedAt) {
-        updatedAt = partSeg.updatedAt;
+        if (expectedUpdatedAt === null) {
+          expectedUpdatedAt = partSeg.updatedAt;
+        } else if (expectedUpdatedAt !== partSeg.updatedAt) {
+          throw new SnapshotImportFileError("CONFLICTING_SEGMENT_METADATA", entry.fileName);
+        }
+      }
+      fullText += partSeg.text_segment;
+    }
+
+    if (requiresIntegrity) {
+      if (
+        fullText.length !== expectedLen ||
+        computeTextFingerprint(fullText) !== expectedFp
+      ) {
+        throw new SnapshotImportFileError("CORRUPTED_SEGMENT_CHECKSUM", entries[0].fileName);
       }
     }
-    if (!complete) {
-      incompleteSegmentedNotes += 1;
-      continue;
-    }
-    if (
-      (typeof expectedLen === "number" && fullText.length !== expectedLen) ||
-      (typeof expectedFp === "string" && computeTextFingerprint(fullText) !== expectedFp)
-    ) {
-      throw new SnapshotImportFileError("CORRUPTED_SEGMENT_CHECKSUM", fileName);
-    }
-    reassembledNotes[videoId] = { text: fullText, tags, updatedAt };
+    reassembledNotes[videoId] = {
+      text: fullText,
+      tags,
+      updatedAt: expectedUpdatedAt ?? new Date(0).toISOString(),
+    };
   }
 
   const reassembledViews: SavedContentView[] = [];
-  let incompleteSegmentedViews = 0;
-  for (const { fileName, segs } of viewSegGroups.values()) {
-    const total = segs[0].total_segments;
-    const byIdx = new Map<number, SnapshotSavedViewSegment>();
-    for (const seg of segs) {
-      if (seg.total_segments === total && !byIdx.has(seg.segment_index)) {
-        byIdx.set(seg.segment_index, seg);
+  for (const { entries } of viewSegGroups.values()) {
+    const total = entries[0].seg.total_segments;
+    const byIdx = new Map<
+      number,
+      { seg: SnapshotSavedViewSegment; fileName: string; hasExportBatchId: boolean }
+    >();
+    for (const entry of entries) {
+      if (entry.seg.total_segments !== total) {
+        throw new SnapshotImportFileError("CONFLICTING_SEGMENT_METADATA", entry.fileName);
       }
+      if (byIdx.has(entry.seg.segment_index)) {
+        throw new SnapshotImportFileError("CONFLICTING_SEGMENT_METADATA", entry.fileName);
+      }
+      byIdx.set(entry.seg.segment_index, entry);
     }
     if (byIdx.size !== total) {
-      incompleteSegmentedViews += 1;
-      continue;
+      throw new SnapshotImportFileError("INCOMPLETE_SEGMENTED_ENTRY", entries[0].fileName, undefined, {
+        missingPartIndices,
+        expectedTotalParts,
+      });
     }
-    let fullQuery = "";
-    let complete = true;
-    const expectedLen = byIdx.get(1)?.full_length;
-    const expectedFp = byIdx.get(1)?.full_fingerprint;
-    for (let idx = 1; idx <= total; idx += 1) {
-      const partSeg = byIdx.get(idx);
-      if (!partSeg) {
-        complete = false;
-        break;
+
+    const requiresIntegrity =
+      entries.some((e) => e.hasExportBatchId) ||
+      entries.some((e) => hasOwnIntegrityField(e.seg));
+
+    let expectedLen: number | undefined;
+    let expectedFp: string | undefined;
+    if (requiresIntegrity) {
+      for (let idx = 1; idx <= total; idx += 1) {
+        const entry = byIdx.get(idx);
+        if (!entry) {
+          throw new SnapshotImportFileError("INCOMPLETE_SEGMENTED_ENTRY", entries[0].fileName);
+        }
+        const partSeg = entry.seg;
+        if (
+          !isValidFullLength(partSeg.full_length) ||
+          !isValidFullFingerprint(partSeg.full_fingerprint) ||
+          !partSeg.full_fingerprint.endsWith(`:${partSeg.full_length}`)
+        ) {
+          throw new SnapshotImportFileError("CORRUPTED_SEGMENT_CHECKSUM", entry.fileName);
+        }
+        if (idx === 1) {
+          expectedLen = partSeg.full_length;
+          expectedFp = partSeg.full_fingerprint;
+        } else if (
+          partSeg.full_length !== expectedLen ||
+          partSeg.full_fingerprint !== expectedFp
+        ) {
+          throw new SnapshotImportFileError("CORRUPTED_SEGMENT_CHECKSUM", entry.fileName);
+        }
       }
+    }
+
+    let fullQuery = "";
+    const meta = byIdx.get(1)!.seg.view;
+    const expectedViewMetaKey = stableViewMetaKey(meta as unknown as Record<string, unknown>);
+    for (let idx = 1; idx <= total; idx += 1) {
+      const entry = byIdx.get(idx);
+      if (!entry) {
+        throw new SnapshotImportFileError("INCOMPLETE_SEGMENTED_ENTRY", entries[0].fileName);
+      }
+      const partSeg = entry.seg;
       if (
-        (typeof expectedLen === "number" && partSeg.full_length !== expectedLen) ||
-        (typeof expectedFp === "string" && partSeg.full_fingerprint !== expectedFp)
+        idx > 1 &&
+        stableViewMetaKey(partSeg.view as unknown as Record<string, unknown>) !== expectedViewMetaKey
       ) {
-        throw new SnapshotImportFileError("CORRUPTED_SEGMENT_CHECKSUM", fileName);
+        throw new SnapshotImportFileError("CONFLICTING_SEGMENT_METADATA", entry.fileName);
       }
       fullQuery += partSeg.search_query_segment;
     }
-    if (!complete) {
-      incompleteSegmentedViews += 1;
-      continue;
+
+    if (requiresIntegrity) {
+      if (
+        fullQuery.length !== expectedLen ||
+        computeTextFingerprint(fullQuery) !== expectedFp
+      ) {
+        throw new SnapshotImportFileError("CORRUPTED_SEGMENT_CHECKSUM", entries[0].fileName);
+      }
     }
-    if (
-      (typeof expectedLen === "number" && fullQuery.length !== expectedLen) ||
-      (typeof expectedFp === "string" && computeTextFingerprint(fullQuery) !== expectedFp)
-    ) {
-      throw new SnapshotImportFileError("CORRUPTED_SEGMENT_CHECKSUM", fileName);
-    }
-    const meta = segs[0].view;
     reassembledViews.push({
       ...meta,
       searchQuery: fullQuery,
     });
   }
+
+  const incompleteSegmentedNotes = 0;
+  const incompleteSegmentedViews = 0;
 
   // Phase 2: Persist validated notes and views
   let importedNotes = 0;

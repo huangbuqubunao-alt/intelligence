@@ -36,7 +36,10 @@ import {
 import { findRelatedContentItems } from "./relatedContent";
 import { buildVerifiedIntelligenceMarkdown, downloadMarkdownText } from "./intelligenceExport";
 import { buildSelectedContentMarkdown } from "./contentExport";
-import { exportStudyWorkspaceSnapshotParts } from "./studyWorkspaceSnapshot";
+import {
+  buildStudySnapshotPartFilename,
+  exportStudyWorkspaceSnapshotParts,
+} from "./studyWorkspaceSnapshot";
 import { buildFollowingAuditMarkdown } from "./followingAuditExport";
 import {
   collectWorkspaceChecklistItems,
@@ -2201,12 +2204,11 @@ function Workspace() {
           });
           const url = URL.createObjectURL(blob);
           const a = document.createElement("a");
-          const batchTag = exportBatchId.replace(/[^A-Za-z0-9]/g, "").slice(0, 6) || "batch";
           a.href = url;
-          a.download =
-            totalParts === 1
-              ? `intelligence-study-snapshot-${stamp}.json`
-              : `intelligence-study-snapshot-${stamp}-${batchTag}-part-${partIndex}-of-${totalParts}.json`;
+          a.download = buildStudySnapshotPartFilename(
+            { partIndex, totalParts, exportBatchId },
+            { prefix: "intelligence-study-snapshot", dateStamp: stamp },
+          );
           document.body.appendChild(a);
           a.click();
           a.remove();

@@ -17,9 +17,11 @@ import {
 } from "./researchExport";
 import { clearSavedContentViews, readSavedContentViews, saveContentView } from "./savedViews";
 import {
+  buildStudySnapshotPartFilename,
   computeTextFingerprint,
   exportStudyWorkspaceSnapshotJson,
   exportStudyWorkspaceSnapshotParts,
+  formatExportBatchTag,
   importStudyWorkspaceSnapshotJson,
   importStudyWorkspaceSnapshotPayloads,
   SnapshotImportFileError,
@@ -295,9 +297,10 @@ describe("Codex PR #59 Remediation (P1-01..P1-04, P2-01..P2-09, P3-01)", () => {
 
     localStorage.clear();
     clearSavedContentViews();
-    for (const part of parts10001) {
-      importStudyWorkspaceSnapshotJson(part.json);
-    }
+    const res10001 = importStudyWorkspaceSnapshotPayloads(
+      parts10001.map((part) => ({ name: `part-${part.partIndex}.json`, rawJson: part.json })),
+    );
+    expect(res10001.missingPartIndices).toEqual([]);
     expect(readPersonalNote("n_1")?.text).toBe("Short #1");
     expect(readPersonalNote("n_10001")?.text).toBe("Short #10001");
 
@@ -322,9 +325,9 @@ describe("Codex PR #59 Remediation (P1-01..P1-04, P2-01..P2-09, P3-01)", () => {
     expect(zhParts[1].byteLength).toBeLessThanOrEqual(10 * 1024 * 1024);
 
     localStorage.clear();
-    for (const part of zhParts) {
-      importStudyWorkspaceSnapshotJson(part.json);
-    }
+    importStudyWorkspaceSnapshotPayloads(
+      zhParts.map((part) => ({ name: `zh-${part.partIndex}.json`, rawJson: part.json })),
+    );
     expect(readPersonalNote("zh_1")?.text.length).toBe(1800000);
     expect(readPersonalNote("zh_2")?.text.length).toBe(1800000);
   });
@@ -910,13 +913,14 @@ describe("Codex PR #59 Remediation (P1-01..P1-04, P2-01..P2-09, P3-01)", () => {
       saved_views: [],
     });
 
-    // 1) Uploading only part 2 of 2 explicitly warns missing part 1
+    // 1) Uploading only part 2 of 2 atomically aborts with explicit missing volume alert & 0 writes
     const part2File = new File([part2Json], "part-2-of-2.json", { type: "application/json" });
     Object.defineProperty(part2File, "text", { value: async () => part2Json });
     fireEvent.change(fileInput, { target: { files: [part2File] } });
     await waitFor(() => {
-      expect(screen.getByText(/缺少第 1 卷（共 2 卷）/)).toBeTruthy();
+      expect(screen.getByRole("alert").textContent).toMatch(/缺少第 1 卷（共 2 卷）/);
     });
+    expect(readPersonalNote("v2")).toBeNull();
 
     // 2) Atomic validation: uploading valid part 1 + corrupt `{` part 2 writes NOTHING new and names corrupt file
     localStorage.clear();
@@ -1142,5 +1146,492 @@ describe("Codex PR #59 Remediation (P1-01..P1-04, P2-01..P2-09, P3-01)", () => {
     });
     expect(readPersonalNote("r")).toBeNull();
     void textA;
+  });
+
+  it("Round 6 R5-P1-01: atomically rejects missing volumes, incomplete/invalid/conflicting segments across empty and non-empty stores without mutating any localStorage key", async () => {
+    const backing = new Map<string, string>();
+    const storageProto = Object.getPrototypeOf(window.localStorage) as Storage;
+    vi.spyOn(storageProto, "getItem").mockImplementation((k: string) => backing.get(k) ?? null);
+    vi.spyOn(storageProto, "setItem").mockImplementation((k: string, v: string) => {
+      backing.set(k, String(v));
+    });
+    vi.spyOn(storageProto, "removeItem").mockImplementation((k: string) => {
+      backing.delete(k);
+    });
+    vi.spyOn(storageProto, "clear").mockImplementation(() => {
+      backing.clear();
+    });
+
+    const snapEntries = () =>
+      Array.from(backing.entries()).sort(([a], [b]) => a.localeCompare(b));
+
+    const mixedIncompleteNotePayload = JSON.stringify({
+      version: 2,
+      export_batch_id: "r6-batch-incomplete-1",
+      exported_at: "2026-11-28T16:00:00Z",
+      part_index: 1,
+      total_parts: 1,
+      notes: {
+        normalNote: { text: "Normal note should NOT persist", tags: ["safe"], updatedAt: "2026-11-28T15:00:00Z" },
+      },
+      saved_views: [
+        {
+          id: "normal-view-1",
+          name: "Normal view should NOT persist",
+          searchQuery: "agent",
+          providerFilter: "ALL",
+          bucketFilter: "ALL",
+          topicFilter: "ALL",
+          channelFilter: "ALL",
+          tagFilter: "ALL",
+          createdAt: "2026-11-28T15:00:00Z",
+        },
+      ],
+      note_segments: [
+        {
+          video_id: "long_incomplete_note",
+          tags: ["long"],
+          updatedAt: "2026-11-28T15:00:00Z",
+          segment_index: 1,
+          total_segments: 2,
+          text_segment: "First half only",
+          full_length: 30,
+          full_fingerprint: computeTextFingerprint("First half onlySecond half!!"),
+        },
+      ],
+    });
+
+    const mixedIncompleteViewPayload = JSON.stringify({
+      version: 2,
+      export_batch_id: "r6-batch-incomplete-view",
+      exported_at: "2026-11-28T16:01:00Z",
+      part_index: 1,
+      total_parts: 1,
+      notes: {
+        normalNote2: { text: "Another normal note", tags: [], updatedAt: "2026-11-28T15:00:00Z" },
+      },
+      saved_views: [
+        {
+          id: "normal-view-2",
+          name: "Another normal view",
+          searchQuery: "",
+          providerFilter: "ALL",
+          bucketFilter: "ALL",
+          topicFilter: "ALL",
+          channelFilter: "ALL",
+          tagFilter: "ALL",
+          createdAt: "2026-11-28T15:00:00Z",
+        },
+      ],
+      saved_view_segments: [
+        {
+          view: {
+            id: "long-view-incomplete",
+            name: "Incomplete View",
+            providerFilter: "ALL",
+            bucketFilter: "ALL",
+            topicFilter: "ALL",
+            channelFilter: "ALL",
+            tagFilter: "ALL",
+            createdAt: "2026-11-28T15:00:00Z",
+          },
+          segment_index: 1,
+          total_segments: 2,
+          search_query_segment: "part1",
+          full_length: 10,
+          full_fingerprint: computeTextFingerprint("part1part2"),
+        },
+      ],
+    });
+
+    const declaredMissingVolumePayload = JSON.stringify({
+      version: 2,
+      export_batch_id: "r6-batch-missing-vol",
+      exported_at: "2026-11-28T16:02:00Z",
+      part_index: 1,
+      total_parts: 2,
+      notes: { normalInVol1: { text: "Vol 1 normal", tags: [], updatedAt: "2026-11-28T15:00:00Z" } },
+      saved_views: [
+        {
+          id: "view-in-vol1",
+          name: "Vol 1 view",
+          searchQuery: "",
+          providerFilter: "ALL",
+          bucketFilter: "ALL",
+          topicFilter: "ALL",
+          channelFilter: "ALL",
+          tagFilter: "ALL",
+          createdAt: "2026-11-28T15:00:00Z",
+        },
+      ],
+    });
+
+    const invalidSegmentStructurePayload = JSON.stringify({
+      version: 2,
+      export_batch_id: "r6-batch-bad-seg",
+      notes: { normalWithBadSeg: { text: "Normal", tags: [], updatedAt: "2026-11-28T15:00:00Z" } },
+      saved_views: [],
+      note_segments: [null],
+    });
+
+    const conflictingMetaPayload = JSON.stringify({
+      version: 2,
+      export_batch_id: "r6-batch-conflict-meta",
+      notes: {},
+      saved_views: [],
+      note_segments: [
+        {
+          video_id: "c1",
+          tags: ["a"],
+          updatedAt: "2026-11-28T15:00:00Z",
+          segment_index: 1,
+          total_segments: 2,
+          text_segment: "abc",
+          full_length: 6,
+          full_fingerprint: computeTextFingerprint("abcdef"),
+        },
+        {
+          video_id: "c1",
+          tags: ["b"],
+          updatedAt: "2026-11-28T15:00:00Z",
+          segment_index: 2,
+          total_segments: 2,
+          text_segment: "def",
+          full_length: 6,
+          full_fingerprint: computeTextFingerprint("abcdef"),
+        },
+      ],
+    });
+
+    const runAllFailureCasesAndAssertUnchanged = () => {
+      const before = snapEntries();
+      expect(() =>
+        importStudyWorkspaceSnapshotPayloads([
+          { name: "incomplete-note.json", rawJson: mixedIncompleteNotePayload },
+        ]),
+      ).toThrow("INCOMPLETE_SEGMENTED_ENTRY");
+      expect(snapEntries()).toEqual(before);
+
+      expect(() =>
+        importStudyWorkspaceSnapshotPayloads([
+          { name: "incomplete-view.json", rawJson: mixedIncompleteViewPayload },
+        ]),
+      ).toThrow("INCOMPLETE_SEGMENTED_ENTRY");
+      expect(snapEntries()).toEqual(before);
+
+      expect(() =>
+        importStudyWorkspaceSnapshotPayloads([
+          { name: "missing-vol-2.json", rawJson: declaredMissingVolumePayload },
+        ]),
+      ).toThrow("MISSING_SNAPSHOT_PARTS");
+      expect(snapEntries()).toEqual(before);
+
+      expect(() =>
+        importStudyWorkspaceSnapshotPayloads([
+          { name: "bad-seg.json", rawJson: invalidSegmentStructurePayload },
+        ]),
+      ).toThrow("INVALID_SEGMENT_STRUCTURE");
+      expect(snapEntries()).toEqual(before);
+
+      expect(() =>
+        importStudyWorkspaceSnapshotPayloads([
+          { name: "conflict-meta.json", rawJson: conflictingMetaPayload },
+        ]),
+      ).toThrow("CONFLICTING_SEGMENT_METADATA");
+      expect(snapEntries()).toEqual(before);
+    };
+
+    // 1) Empty store
+    localStorage.clear();
+    runAllFailureCasesAndAssertUnchanged();
+
+    // 2) Non-empty store: byte-for-byte invariant on every key
+    backing.set("yia.ui-language", "zh-CN");
+    savePersonalNote("existing-note", { text: "Keep this exact existing note", tags: ["keep"] });
+    saveContentView({
+      name: "Existing View",
+      searchQuery: "keep",
+      providerFilter: "ALL",
+      bucketFilter: "STARRED",
+      topicFilter: "ALL",
+      channelFilter: "ALL",
+      tagFilter: "ALL",
+    });
+    const seededBaseline = snapEntries();
+    runAllFailureCasesAndAssertUnchanged();
+    expect(snapEntries()).toEqual(seededBaseline);
+
+    // 3) Independent standalone single-file backups can still be multi-selected & merged cleanly
+    const standaloneA = JSON.stringify({
+      version: 2,
+      export_batch_id: "standalone-a",
+      notes: { sa: { text: "Standalone A", tags: [], updatedAt: "2026-11-28T16:10:00Z" } },
+      saved_views: [],
+    });
+    const standaloneB = JSON.stringify({
+      version: 2,
+      export_batch_id: "standalone-b",
+      notes: { sb: { text: "Standalone B", tags: [], updatedAt: "2026-11-28T16:11:00Z" } },
+      saved_views: [],
+    });
+    const standaloneRes = importStudyWorkspaceSnapshotPayloads([
+      { name: "standalone-a.json", rawJson: standaloneA },
+      { name: "standalone-b.json", rawJson: standaloneB },
+    ]);
+    expect(standaloneRes.importedNotes).toBe(2);
+    expect(readPersonalNote("sa")?.text).toBe("Standalone A");
+    expect(readPersonalNote("sb")?.text).toBe("Standalone B");
+
+    // 4) Settings UI rejects normal+incomplete batch atomically without partial-success banner & preserves non-empty store
+    const preUiBaseline = snapEntries();
+    vi.stubGlobal("fetch", () => okJson({}));
+    render(
+      <UiLanguageProvider>
+        <WorkspaceAiSettingsPanel />
+      </UiLanguageProvider>,
+    );
+    const fileInput = screen.getByLabelText("选择个人笔记 JSON 文件") as HTMLInputElement;
+    const fIncomplete = new File([mixedIncompleteNotePayload], "mixed-incomplete.json", {
+      type: "application/json",
+    });
+    Object.defineProperty(fIncomplete, "text", { value: async () => mixedIncompleteNotePayload });
+    fireEvent.change(fileInput, { target: { files: [fIncomplete] } });
+    await waitFor(() => {
+      expect(screen.getByRole("alert").textContent).toContain("分段长记录缺少必要片段");
+    });
+    expect(screen.queryByText(/已合并导入/)).toBeNull();
+    expect(snapEntries()).toEqual(preUiBaseline);
+  });
+
+  it("Round 6 R5-P1-02: blocks integrity downgrade on both notes and saved views when segment-1/any/all checksum fields are stripped or invalid, while preserving pure legacy Round 4 restore", () => {
+    const backing = new Map<string, string>();
+    const storageProto = Object.getPrototypeOf(window.localStorage) as Storage;
+    vi.spyOn(storageProto, "getItem").mockImplementation((k: string) => backing.get(k) ?? null);
+    vi.spyOn(storageProto, "setItem").mockImplementation((k: string, v: string) => {
+      backing.set(k, String(v));
+    });
+    vi.spyOn(storageProto, "removeItem").mockImplementation((k: string) => {
+      backing.delete(k);
+    });
+    vi.spyOn(storageProto, "clear").mockImplementation(() => {
+      backing.clear();
+    });
+
+    const snapEntries = () =>
+      Array.from(backing.entries()).sort(([a], [b]) => a.localeCompare(b));
+
+    const longBody = "N".repeat(200_000);
+    const longQuery = "Q".repeat(200_000);
+    savePersonalNote("big-note", { text: longBody, tags: ["n1"] });
+    saveContentView({
+      name: "Big Query View",
+      searchQuery: longQuery,
+      providerFilter: "ALL",
+      bucketFilter: "ALL",
+      topicFilter: "ALL",
+      channelFilter: "ALL",
+      tagFilter: "ALL",
+    });
+
+    const parts = exportStudyWorkspaceSnapshotParts({ maxBytes: 120_000 });
+    expect(parts.length).toBeGreaterThanOrEqual(4);
+
+    localStorage.clear();
+    const seededBefore = (() => {
+      backing.set("yia.ui-language", "en");
+      savePersonalNote("keep", { text: "Untouched", tags: [] });
+      return snapEntries();
+    })();
+
+    const mutatePayloads = (
+      mutator: (parsedParts: Array<Record<string, unknown>>) => void,
+    ) => {
+      const cloned = parts.map((p) => JSON.parse(p.json) as Record<string, unknown>);
+      mutator(cloned);
+      return cloned.map((obj, idx) => ({
+        name: `part-${idx + 1}.json`,
+        rawJson: JSON.stringify(obj),
+      }));
+    };
+
+    type SegLike = Record<string, unknown>;
+    const mutateFirstSegment = (
+      cloned: Array<Record<string, unknown>>,
+      key: "note_segments" | "saved_view_segments",
+      fn: (seg: SegLike, indexInList: number) => void,
+    ) => {
+      let seen = 0;
+      for (const obj of cloned) {
+        const list = obj[key] as SegLike[] | undefined;
+        if (!Array.isArray(list)) continue;
+        for (const seg of list) {
+          fn(seg, seen);
+          seen += 1;
+        }
+      }
+    };
+
+    for (const segKey of ["note_segments", "saved_view_segments"] as const) {
+      // Case A: strip full_length + full_fingerprint ONLY from segment 1 (new format with export_batch_id)
+      expect(() =>
+        importStudyWorkspaceSnapshotPayloads(
+          mutatePayloads((cloned) =>
+            mutateFirstSegment(cloned, segKey, (seg, idx) => {
+              if (idx === 0) {
+                delete seg.full_length;
+                delete seg.full_fingerprint;
+              }
+            }),
+          ),
+        ),
+      ).toThrow("CORRUPTED_SEGMENT_CHECKSUM");
+      expect(snapEntries()).toEqual(seededBefore);
+
+      // Case B: strip full_length + full_fingerprint from ALL segments in new-format batch (export_batch_id present)
+      expect(() =>
+        importStudyWorkspaceSnapshotPayloads(
+          mutatePayloads((cloned) =>
+            mutateFirstSegment(cloned, segKey, (seg) => {
+              delete seg.full_length;
+              delete seg.full_fingerprint;
+            }),
+          ),
+        ),
+      ).toThrow("CORRUPTED_SEGMENT_CHECKSUM");
+      expect(snapEntries()).toEqual(seededBefore);
+
+      // Case C: strip export_batch_id AND strip segment 1 checksum while leaving segment 2 checksum intact (mixed downgrade attempt)
+      expect(() =>
+        importStudyWorkspaceSnapshotPayloads(
+          mutatePayloads((cloned) => {
+            for (const obj of cloned) {
+              delete obj.export_batch_id;
+            }
+            mutateFirstSegment(cloned, segKey, (seg, idx) => {
+              if (idx === 0) {
+                delete seg.full_length;
+                delete seg.full_fingerprint;
+              }
+            });
+          }),
+        ),
+      ).toThrow("CORRUPTED_SEGMENT_CHECKSUM");
+      expect(snapEntries()).toEqual(seededBefore);
+
+      // Case D: invalid full_length type / negative value / bad full_fingerprint format
+      expect(() =>
+        importStudyWorkspaceSnapshotPayloads(
+          mutatePayloads((cloned) =>
+            mutateFirstSegment(cloned, segKey, (seg, idx) => {
+              if (idx === 0) {
+                seg.full_length = "200000";
+              }
+            }),
+          ),
+        ),
+      ).toThrow("CORRUPTED_SEGMENT_CHECKSUM");
+      expect(() =>
+        importStudyWorkspaceSnapshotPayloads(
+          mutatePayloads((cloned) =>
+            mutateFirstSegment(cloned, segKey, (seg, idx) => {
+              if (idx === 0) {
+                seg.full_fingerprint = "not-a-valid-fp";
+              }
+            }),
+          ),
+        ),
+      ).toThrow("CORRUPTED_SEGMENT_CHECKSUM");
+      expect(snapEntries()).toEqual(seededBefore);
+    }
+
+    // Pure legacy Round 4 format (no export_batch_id AND no full_length / full_fingerprint anywhere) restores forward & reverse cleanly
+    const pureLegacyPayloads = mutatePayloads((cloned) => {
+      for (const obj of cloned) {
+        delete obj.export_batch_id;
+      }
+      for (const segKey of ["note_segments", "saved_view_segments"] as const) {
+        mutateFirstSegment(cloned, segKey, (seg) => {
+          delete seg.full_length;
+          delete seg.full_fingerprint;
+        });
+      }
+    });
+    localStorage.clear();
+    const legacyFwd = importStudyWorkspaceSnapshotPayloads(pureLegacyPayloads);
+    expect(legacyFwd.importedNotes).toBe(1);
+    expect(legacyFwd.importedViews).toBe(1);
+    expect(computeTextFingerprint(readPersonalNote("big-note")?.text ?? "")).toBe(
+      computeTextFingerprint(longBody),
+    );
+    expect(computeTextFingerprint(readSavedContentViews()[0]?.searchQuery ?? "")).toBe(
+      computeTextFingerprint(longQuery),
+    );
+
+    localStorage.clear();
+    const legacyRev = importStudyWorkspaceSnapshotPayloads([...pureLegacyPayloads].reverse());
+    expect(legacyRev.importedNotes).toBe(1);
+    expect(legacyRev.importedViews).toBe(1);
+    expect(computeTextFingerprint(readPersonalNote("big-note")?.text ?? "")).toBe(
+      computeTextFingerprint(longBody),
+    );
+  });
+
+  it("Round 6 R5-P2-01: generates unique non-colliding batch tags and unified filenames across Settings and Command Palette even when Date.now is frozen and crypto.randomUUID is unavailable", () => {
+    const fixedIso = "2026-11-28T16:00:00.000Z";
+    vi.spyOn(Date.prototype, "toISOString").mockReturnValue(fixedIso);
+    vi.spyOn(Date, "now").mockReturnValue(1795881600000);
+
+    expect(formatExportBatchTag("batch_m3xyz_aaaa1111")).not.toBe(
+      formatExportBatchTag("batch_m3xyz_bbbb2222"),
+    );
+
+    const origCryptoDesc = Object.getOwnPropertyDescriptor(globalThis, "crypto");
+    try {
+      // 1) Fallback with crypto.getRandomValues only (randomUUID unavailable)
+      Object.defineProperty(globalThis, "crypto", {
+        configurable: true,
+        value: {
+          getRandomValues: (arr: Uint8Array) => {
+            for (let i = 0; i < arr.length; i += 1) arr[i] = (i * 37 + 11) & 0xff;
+            return arr;
+          },
+        },
+      });
+      savePersonalNote("n-tag-1", { text: "Small", tags: [] });
+      const batch1 = exportStudyWorkspaceSnapshotParts();
+      const batch2 = exportStudyWorkspaceSnapshotParts();
+      expect(batch1[0].exportBatchId).not.toBe(batch2[0].exportBatchId);
+      const fnNotes1 = buildStudySnapshotPartFilename(
+        { partIndex: 1, totalParts: 2, exportBatchId: batch1[0].exportBatchId },
+        { prefix: "intelligence-personal-notes", dateStamp: "2026-11-28" },
+      );
+      const fnNotes2 = buildStudySnapshotPartFilename(
+        { partIndex: 1, totalParts: 2, exportBatchId: batch2[0].exportBatchId },
+        { prefix: "intelligence-personal-notes", dateStamp: "2026-11-28" },
+      );
+      const fnStudy1 = buildStudySnapshotPartFilename(
+        { partIndex: 1, totalParts: 2, exportBatchId: batch1[0].exportBatchId },
+        { prefix: "intelligence-study-snapshot", dateStamp: "2026-11-28" },
+      );
+      expect(fnNotes1).not.toBe(fnNotes2);
+      expect(fnNotes1).toMatch(/^intelligence-personal-notes-2026-11-28-[0-9a-f]{8}-part-1-of-2\.json$/);
+      expect(fnStudy1).toMatch(/^intelligence-study-snapshot-2026-11-28-[0-9a-f]{8}-part-1-of-2\.json$/);
+
+      // 2) Fallback with crypto completely unavailable + identical Date.now
+      Object.defineProperty(globalThis, "crypto", {
+        configurable: true,
+        value: undefined,
+      });
+      const batch3 = exportStudyWorkspaceSnapshotParts();
+      const batch4 = exportStudyWorkspaceSnapshotParts();
+      expect(batch3[0].exportBatchId).not.toBe(batch4[0].exportBatchId);
+      expect(formatExportBatchTag(batch3[0].exportBatchId)).not.toBe(
+        formatExportBatchTag(batch4[0].exportBatchId),
+      );
+    } finally {
+      if (origCryptoDesc) {
+        Object.defineProperty(globalThis, "crypto", origCryptoDesc);
+      }
+    }
   });
 });
