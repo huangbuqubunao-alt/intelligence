@@ -1,4 +1,4 @@
-# Intelligence · PR #59 独立终审整改交付报告（Round 5 Ready）
+# Intelligence · PR #59 独立终审整改交付报告（Round 6 Ready）
 
 - **目标分支**：`antigravity/autonomous-product-evolution-wave8-20261127`（[PR #59](https://github.com/huangbuqubunao-alt/intelligence/pull/59)，保持 Draft）
 - **仓库 `main` 基线**：`f7b97134a9fafd3e8e447851a4237bdc66f7e60e`（全程未修改）
@@ -6,8 +6,9 @@
 - **Round 2 基线**：代码 `81c16adb1be072cb3353d4b7194a4b6fae947e80` · 交付 `edf86fc6a2759a8c36ec0dd4dbfdc9593de9d7d8`
 - **Round 3 基线**：代码 `2b0c4d6b40856a89fed7d4c21c2f1b837db1f574` · 交付 `8618ae53d6f46fdbbfc5bd69bd6683f346331c30`
 - **Round 4 基线**：代码 `a31b0bdcbce9b8af52fe2f31ea0944b5520c2184` · 交付 `1afe92dd50481c93982b9003a54f0bc2af9a440f`
-- **最新已验证代码基线（`VERIFIED_CODE_SHA_R5`）**：`280b73bdac3bef5d76dba67474dfef0826d0c01d`
-- **日期**：2026-11-28（Asia/Shanghai）
+- **Round 5 基线**：代码 `280b73bdac3bef5d76dba67474dfef0826d0c01d` · 交付 `4ad21c73d8e0c09b1d3af3611fa5b0680c68cec0`
+- **最新已验证代码基线（`VERIFIED_CODE_SHA_R6`）**：`1ec2e4855453094f4ddd01ff56a5e8cf3cfdfbef`
+- **日期**：2026-11-29（Asia/Shanghai，最终裁决待独立 Reviewer 核定）
 
 ---
 
@@ -69,12 +70,22 @@
 
 ---
 
-## 六、最新全量验证证据（均运行于 `VERIFIED_CODE_SHA_R5 = 280b73bd`）
+## 六、第六轮定向微补丁（针对 Codex Round 5 `B / HOLD` — `R5-P1-01`、`R5-P1-02`、`R5-P2-01`）
 
-- **前端构建与静态检查**：`npx tsc --noEmit` 0 错误；`vite v5.4.19` 生产构建 `888ms` 通过。
-- **前端自动化测试全集**：`npx vitest run --poolOptions.forks.minForks=1 --poolOptions.forks.maxForks=3` → **102/102 测试文件、1377/1377 用例全部通过（`58.25s`）**。
+| 复审发现 | 触发根因 | 本轮精确收口方案 | Round 6 验证依据 |
+| :--- | :--- | :--- | :--- |
+| **`R5-P1-01`** 缺片及缺卷未整体拒写 | `importStudyWorkspaceSnapshotPayloads` 遇到缺片仅递增计数并 `continue`，用 `.filter()` 静默过滤非法分段，对缺卷也继续执行 Phase 2 写盘 | 1. Phase 1 整体预检：对已声明分卷缺失（`MISSING_SNAPSHOT_PARTS`）、分段缺片（`INCOMPLETE_SEGMENTED_ENTRY`）、非法分段元素或结构（`INVALID_SEGMENT_STRUCTURE`，不再 `.filter()`）及互斥/重复元数据（`CONFLICTING_SEGMENT_METADATA` / `INVALID_SNAPSHOT_PART_METADATA` / `DUPLICATE_SNAPSHOT_PART`）全部在 Phase 2 之前原子抛错拒写；<br>2. 设置页为上述错误呈现明确 `role="alert"` 拒写提示（绝不展示部分成功）；<br>3. 保留独立单文件备份多选兼容与 Phase 2 浏览器存储配额反馈机制。 | 实测 Chrome 空库与非空库（预置笔记+视图+语言设置）混入普通记录+不完整分段、缺卷、非法 `[null]` 分段、损坏 JSON，均立即触发 `role="alert"` 拒写且 `localStorage` 全键逐字节一致（`SHA-256 = 81d24afc...`）；Vitest `R5-P1-01` 用例覆盖空库与非空库全矩阵及独立单文件合并。 |
+| **`R5-P1-02`** 新版第一分段缺失校验字段可降级绕过 | `expectedLen` / `expectedFp` 仅读取自首段且以 `typeof === "number"` 决定是否校验，删除首段字段即可降级 | 1. 以 `export_batch_id` 或任意分段存在 `full_length` / `full_fingerprint` 明确区分新版/混合载荷与纯历史 Round 4 格式；<br>2. 非纯历史格式下，**每一分段**均必须具备类型与格式合法且全组完全一致的 `full_length` 与 `full_fingerprint`，首段/任意段/全部删除或类型异常均抛出 `CORRUPTED_SEGMENT_CHECKSUM`；<br>3. 笔记正文与常用视图 `searchQuery` 对称校验；纯历史 Round 4 无校验字段备份正反序继续无损兼容。 | 实测 Chrome 删除新版首段 `full_length` / `full_fingerprint` 与篡改首段指纹均立即整批拒写（空库 0/0、非空库逐字节不变）；Vitest `R5-P1-02` 对笔记与视图分段对称覆盖删除首段、全部删除、混合剥离、非法类型/格式与纯历史正反序恢复。 |
+| **`R5-P2-01`** 备用批次短标识截断碰撞 | 备用批次 ID 含固定 `batch_` 前缀，取前 6 位会截取重复前缀 `batchm` | 导出统一由 `buildStudySnapshotPartFilename` 与基于全量 `exportBatchId` 的 8 位随机指纹短标识 `formatExportBatchTag` 生成文件名，`generateExportBatchId` 在 `crypto.randomUUID` 不可用时使用 `crypto.getRandomValues` / 双 32 位随机 + 自增序号兜底。 | 实测 Chrome 同日同源双批次导出文件名分别带 `-11dcfe5a-` 与 `-ccd3270c-`，互不重复且混选拒写；Vitest `R5-P2-01` 冻结 `Date.now` 并禁用 `crypto.randomUUID` 验证同毫秒连续导出文件名及短标识互异。 |
+
+---
+
+## 七、最新全量验证证据（均运行于 `VERIFIED_CODE_SHA_R6 = 1ec2e485`）
+
+- **前端构建与静态检查**：`npx tsc --noEmit` 0 错误；`vite v5.4.19` 生产构建 `897ms` 通过。
+- **前端自动化测试全集**：`npx vitest run --poolOptions.forks.minForks=1 --poolOptions.forks.maxForks=3` → **102/102 测试文件、1380/1380 用例全部通过（`70.45s`）**。
 - **后端静态检查与定向集成回归**：
   - `uv lock --check`（107 packages）、`ruff check src tests scripts`（All checks passed）、`mypy src`（138 source files 0 error）、`scripts/ci_test_manifest.py verify`（`7401 collected / 7190 runnable`）；
-  - 定向集成回归（`test_public_beta_demo_showcase.py` + `test_research_lite.py`）：**16 passed in 52.81s**（全量后端以本轮推送后的 GitHub Actions 14/14 远端流水线为准）。
-- **真实 Chrome 实机验收**（`http://127.0.0.1:8799/` 独立 Showcase Demo）：
-  - 直接使用 Codex 第四轮 `PR59-round4-evidence.zip` 完成 `downloads/single/`（正反序）、`downloads/revision/`（正反序）、`repro-selection/`（跨批次拒写后保持空库）、及本轮带批号多卷新导出 `A1+B2` 隔离实测；`0` 控制台错误、`0` 页面异常、`0` HTTP ≥ 400 请求。
+  - 定向集成回归（`test_public_beta_demo_showcase.py` + `test_research_lite.py`）：**16 passed in 58.15s**（全量后端以本轮推送后的 GitHub Actions 14/14 远端流水线为准）。
+- **真实 Chrome 实机验收**（`http://127.0.0.1:18799/` Showcase Demo 生产产物直连）：
+  - 直接使用 Codex 第四轮 `PR59-round4-evidence.zip` 实测 `repro-selection/` 混选拒写（0/0）、`downloads/single/` 与 `downloads/revision/` 正反序恢复精确匹配原稿 SHA-256（`f0b73dfe...` / `86105997...`）、新版同日同源双批次导出文件名不重（`-11dcfe5a-` / `-ccd3270c-`）且混选拒写、普通记录+不完整分段整批拒写、缺卷拒写、首段指纹删除/篡改拒写，以及非空库执行 8 项失败导入后前后全 `localStorage` 快照逐字节完全一致（`81d24afc...`）；全程 `0` 控制台错误、`0` 页面异常、`0` HTTP ≥ 400 请求。
