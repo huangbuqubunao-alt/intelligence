@@ -24,7 +24,7 @@ describe("Freshly imported local video Content detail UX", () => {
   });
 
   it("replaces contradictory missing-model/unknown/unqualified errors with a clear 1-click ready state and supports async transcription polling", async () => {
-    localStorage.setItem("yia.ui.language", "zh-CN");
+    localStorage.setItem("yia.ui-language", "zh-CN");
     completeOnboarding();
     location.hash = "#Content/localCourse137m";
 

@@ -246,7 +246,7 @@ describe("Manual UX Remediation (#1-#4)", () => {
     await waitFor(() => expect(liveModelsFetched).toBeGreaterThanOrEqual(1));
     expect(await screen.findByRole("option", { name: /qwen3:8b/i })).toBeTruthy();
 
-    // Return to #Home via banner -> resumes Step 2 cleanly and advances to Step 3 (with Bilibili no-VPN info)
+    // Return to #Home via banner -> lands directly on Step 3 (with Bilibili no-VPN info) and allows navigating Back to Step 2
     const backLink = within(returnBanner).getByRole("link", { name: /返回新手引导继续第 3 步/ });
     fireEvent.click(backLink);
     if (location.hash !== "#Home") {
@@ -254,10 +254,11 @@ describe("Manual UX Remediation (#1-#4)", () => {
       window.dispatchEvent(new HashChangeEvent("hashchange"));
     }
 
-    expect(await screen.findByRole("link", { name: "配置总结模型（本地 / 云端）" })).toBeTruthy();
-    fireEvent.click(screen.getByRole("button", { name: "继续" }));
+    expect(await screen.findByRole("button", { name: "添加内容" })).toBeTruthy();
     expect(document.body.textContent).toContain("无需 VPN");
-    expect(screen.getByRole("button", { name: "添加内容" })).toBeTruthy();
+    expect(sessionStorage.getItem(onboardingReturnStepKey)).toBe("2");
+    fireEvent.click(screen.getByRole("button", { name: "返回" }));
+    expect(await screen.findByRole("link", { name: "配置总结模型（本地 / 云端）" })).toBeTruthy();
   });
 
   it("#2 & #4: triggers 1-click Ollama pull and domestic-first Cloud BYOK test connection", async () => {

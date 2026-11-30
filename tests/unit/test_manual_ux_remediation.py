@@ -666,13 +666,20 @@ def test_workspace_ai_curated_downloads_cloud_test_and_routes(
     whisper_calls: list[tuple[str, str]] = []
 
     def fake_whisper_download(model_id: str, slug: str, mirror: str, report: Any) -> Path:
+        import struct
+
         whisper_calls.append((model_id, mirror))
         report({"completed_files": 1, "total_files": 2, "percent": 50, "mirror_used": "https://hf-mirror.com"})
         out_dir = tmp_path.resolve() / "workspace" / ".local-transcription" / "models" / slug
         out_dir.mkdir(parents=True, exist_ok=True)
-        (out_dir / "config.json").write_text("{}", encoding="utf-8")
-        (out_dir / "weights.safetensors").write_bytes(b"weights")
+        (out_dir / "config.json").write_text('{"model_type":"whisper"}', encoding="utf-8")
+        (out_dir / "weights.safetensors").write_bytes(struct.pack("<Q", 2) + b"{}")
         return out_dir
+
+    monkeypatch.setattr(
+        "youtube_intel.workspace_intelligence_hub._is_mlx_whisper_runtime_installed",
+        lambda: True,
+    )
 
     def fake_cloud_test(url: str, api_key: str) -> dict[str, object]:
         if api_key == "sk-bad-key":

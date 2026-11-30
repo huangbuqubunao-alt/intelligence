@@ -50,13 +50,66 @@ function mergeConflictDrafts(
 ): { text: string; tags: string[] } {
   const remoteText = remoteNote?.text?.trim() ?? "";
   const trimmedLocal = localText.trim();
-  const mergedText =
-    remoteText && trimmedLocal && remoteText !== trimmedLocal
-      ? `${remoteText}\n\n---\n${trimmedLocal}`
-      : trimmedLocal || remoteText;
   const mergedTags = normalizeNoteTags(
     [...(remoteNote?.tags ?? []), ...normalizeNoteTags(localTagsRaw)].join(", "),
   );
+  if (!remoteText || !trimmedLocal || remoteText === trimmedLocal) {
+    return { text: trimmedLocal || remoteText, tags: mergedTags };
+  }
+
+  const remoteLines = remoteText.split(/\r?\n/);
+  const localLines = trimmedLocal.split(/\r?\n/);
+  let commonPrefixCount = 0;
+  while (
+    commonPrefixCount < remoteLines.length &&
+    commonPrefixCount < localLines.length &&
+    remoteLines[commonPrefixCount] === localLines[commonPrefixCount]
+  ) {
+    commonPrefixCount += 1;
+  }
+
+  let mergedText: string;
+  if (commonPrefixCount > 0) {
+    const sharedPrefix = remoteLines.slice(0, commonPrefixCount);
+    const remoteTail = remoteLines.slice(commonPrefixCount);
+    const trackHeading = (line: string, currentHeading: string): string =>
+      /^#{1,6}\s+/.test(line) ? line : currentHeading;
+    const seenScopedLines = new Set<string>();
+    let activeHeading = "";
+    for (const rawLine of [...sharedPrefix, ...remoteTail]) {
+      const clean = rawLine.trim();
+      if (!clean) continue;
+      activeHeading = trackHeading(clean, activeHeading);
+      if (!/^#{1,6}\s+/.test(clean)) {
+        seenScopedLines.add(`${activeHeading}\0${clean}`);
+      }
+    }
+    let localHeading = "";
+    for (const rawLine of sharedPrefix) {
+      const clean = rawLine.trim();
+      if (clean) {
+        localHeading = trackHeading(clean, localHeading);
+      }
+    }
+    const uniqueLocalTail = localLines.slice(commonPrefixCount).filter((line) => {
+      const clean = line.trim();
+      if (!clean) return true;
+      localHeading = trackHeading(clean, localHeading);
+      if (/^#{1,6}\s+/.test(clean)) {
+        return true;
+      }
+      const scopedKey = `${localHeading}\0${clean}`;
+      if (seenScopedLines.has(scopedKey)) return false;
+      seenScopedLines.add(scopedKey);
+      return true;
+    });
+    mergedText = [...sharedPrefix, ...remoteTail, ...uniqueLocalTail]
+      .join("\n")
+      .replace(/\n{3,}/g, "\n\n")
+      .trim();
+  } else {
+    mergedText = `${remoteText}\n\n---\n${trimmedLocal}`;
+  }
   return { text: mergedText, tags: mergedTags };
 }
 
@@ -128,28 +181,45 @@ export function ReaderPersonalNoteCard({
       syncFromStore(false);
     };
     const onLocalStoreChange = () => syncFromStore(false);
-
-    syncFromStore(true);
-    window.addEventListener(PERSONAL_NOTES_CHANGED_EVENT, onLocalStoreChange);
-    window.addEventListener("storage", onStorageEvent);
-    return () => {
-      window.removeEventListener(PERSONAL_NOTES_CHANGED_EVENT, onLocalStoreChange);
-      window.removeEventListener("storage", onStorageEvent);
+    const flushPendingOnLeave = () => {
       if (debounceRef.current !== null) {
         window.clearTimeout(debounceRef.current);
         debounceRef.current = null;
       }
-      if (isDirtyRef.current) {
-        const draft = latestDraftRef.current;
-        const currentRemote = readPersonalNote(draft.videoId);
-        if ((currentRemote?.updatedAt ?? null) === baseUpdatedAtRef.current) {
-          savePersonalNoteChecked(draft.videoId, {
-            text: draft.text,
-            tags: normalizeNoteTags(draft.tagDraft),
-          });
+      if (!isDirtyRef.current) return;
+      const draft = latestDraftRef.current;
+      const currentRemote = readPersonalNote(draft.videoId);
+      if ((currentRemote?.updatedAt ?? null) === baseUpdatedAtRef.current) {
+        const { note: saved, persisted } = savePersonalNoteChecked(draft.videoId, {
+          text: draft.text,
+          tags: normalizeNoteTags(draft.tagDraft),
+        });
+        if (persisted) {
+          isDirtyRef.current = false;
+          baseUpdatedAtRef.current = saved?.updatedAt ?? null;
         }
-        isDirtyRef.current = false;
       }
+    };
+    const onVisibilityChange = () => {
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") {
+        flushPendingOnLeave();
+      }
+    };
+
+    syncFromStore(true);
+    window.addEventListener(PERSONAL_NOTES_CHANGED_EVENT, onLocalStoreChange);
+    window.addEventListener("storage", onStorageEvent);
+    window.addEventListener("beforeunload", flushPendingOnLeave);
+    window.addEventListener("pagehide", flushPendingOnLeave);
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => {
+      window.removeEventListener(PERSONAL_NOTES_CHANGED_EVENT, onLocalStoreChange);
+      window.removeEventListener("storage", onStorageEvent);
+      window.removeEventListener("beforeunload", flushPendingOnLeave);
+      window.removeEventListener("pagehide", flushPendingOnLeave);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+      flushPendingOnLeave();
+      isDirtyRef.current = false;
     };
   }, [videoId]);
 
@@ -314,21 +384,25 @@ export function ReaderPersonalNoteCard({
         </h2>
         <div className="reader-personal-note-head-actions">
           <span className="hint" role="status">
-            {saveStatus === "error"
+            {conflictState
               ? zh
-                ? "本机存储空间不足，暂未保存"
-                : "Local storage full — save failed"
-              : saveStatus === "dirty"
+                ? "检测到跨标签冲突，已暂停自动保存"
+                : "Cross-tab conflict — autosave paused"
+              : saveStatus === "error"
                 ? zh
-                  ? "正在保存…"
-                  : "Saving…"
-                : saveStatus === "saved"
+                  ? "本机存储空间不足，暂未保存"
+                  : "Local storage full — save failed"
+                : saveStatus === "dirty"
                   ? zh
-                    ? "已保存在本机（导出 Obsidian 时自动附带）"
-                    : "Saved locally (merged on Obsidian export)"
-                  : zh
-                    ? "纯本机存储"
-                    : "Stored locally"}
+                    ? "正在保存…"
+                    : "Saving…"
+                  : saveStatus === "saved"
+                    ? zh
+                      ? "已保存在本机（导出 Obsidian 时自动附带）"
+                      : "Saved locally (merged on Obsidian export)"
+                    : zh
+                      ? "纯本机存储"
+                      : "Stored locally"}
           </span>
           {hasContent ? (
             <button

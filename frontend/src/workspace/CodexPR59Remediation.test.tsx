@@ -113,6 +113,7 @@ describe("Codex PR #59 Remediation (P1-01..P1-04, P2-01..P2-09, P3-01)", () => {
     // P2-02: Unmount inside 280ms debounce window flushes draft synchronously
     cleanup();
     localStorage.clear();
+    localStorage.setItem("yia.ui-language", "zh-CN");
     const { unmount } = render(
       <UiLanguageProvider>
         <ReaderPersonalNoteCard videoId="vidQuickNav" />

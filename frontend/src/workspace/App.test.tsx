@@ -581,28 +581,28 @@ beforeEach(() => {
   );
 });
 
-test("UI language defaults to Chinese and a saved English choice survives remount", async () => {
+test("UI language defaults to English and a saved Chinese choice survives remount", async () => {
   localStorage.removeItem("yia.ui-language");
   const first = render(<App />);
-  expect(screen.getByRole("button", { name: "关注" })).toBeTruthy();
-  fireEvent.click(screen.getByRole("button", { name: "设置" }));
-  fireEvent.click(await screen.findByRole("button", { name: "编辑语言" }));
-  const uiLanguage = await screen.findByLabelText("界面语言");
-  expect((uiLanguage as HTMLSelectElement).value).toBe("zh-CN");
-  fireEvent.change(uiLanguage, { target: { value: "en" } });
-  fireEvent.click(screen.getByRole("button", { name: "保存语言" }));
-  await screen.findByRole("button", { name: "Following" });
   expect(screen.getByRole("button", { name: "Following" })).toBeTruthy();
-  expect(localStorage.getItem("yia.ui-language")).toBe("en");
+  fireEvent.click(screen.getByRole("button", { name: "Settings" }));
+  fireEvent.click(await screen.findByRole("button", { name: "Edit language" }));
+  const uiLanguage = await screen.findByLabelText("Interface language");
+  expect((uiLanguage as HTMLSelectElement).value).toBe("en");
+  fireEvent.change(uiLanguage, { target: { value: "zh-CN" } });
+  fireEvent.click(screen.getByRole("button", { name: "Save language" }));
+  await screen.findByRole("button", { name: "关注" });
+  expect(screen.getByRole("button", { name: "关注" })).toBeTruthy();
+  expect(localStorage.getItem("yia.ui-language")).toBe("zh-CN");
   first.unmount();
   render(<App />);
-  expect(screen.getByRole("button", { name: "Settings" })).toBeTruthy();
-  fireEvent.click(await screen.findByRole("button", { name: "Edit language" }));
-  expect((await screen.findByLabelText("Interface language") as HTMLSelectElement).value).toBe("en");
+  expect(screen.getByRole("button", { name: "设置" })).toBeTruthy();
+  fireEvent.click(await screen.findByRole("button", { name: "编辑语言" }));
+  expect((await screen.findByLabelText("界面语言") as HTMLSelectElement).value).toBe("zh-CN");
 });
 
 test("Chinese Settings separates editable languages from factual and read-only status", async () => {
-  localStorage.removeItem("yia.ui-language");
+  localStorage.setItem("yia.ui-language", "zh-CN");
   render(<App />);
   fireEvent.click(screen.getByRole("button", { name: "设置" }));
   fireEvent.click(await screen.findByRole("button", { name: "编辑语言" }));
@@ -618,7 +618,7 @@ test("Chinese Settings separates editable languages from factual and read-only s
 });
 
 test("Chinese Settings reports a qualified cloud model with a blocked runtime credential", async () => {
-  localStorage.removeItem("yia.ui-language");
+  localStorage.setItem("yia.ui-language", "zh-CN");
   const defaultFetch = globalThis.fetch;
   vi.stubGlobal("fetch", vi.fn((input: string, init?: RequestInit) => {
     if (input.endsWith("/settings")) return response({
@@ -640,7 +640,7 @@ test("Chinese Settings reports a qualified cloud model with a blocked runtime cr
 });
 
 test("Chinese Following explains discovery-only state and the insight processing choice", async () => {
-  localStorage.removeItem("yia.ui-language");
+  localStorage.setItem("yia.ui-language", "zh-CN");
   vi.stubGlobal("fetch", vi.fn((input: string) => {
     if (input.endsWith("/sources/source-1")) return response({
       source: {
@@ -671,7 +671,7 @@ test.each([
   ["WAITING_MODEL", true, /请先查看数据与费用说明并确认本次执行/],
   ["REJECTED_EVIDENCE", false, /请检查原始字幕和来源/],
 ] as const)("Chinese Content explains %s with cloud availability %s", async (status, cloudAvailable, expected) => {
-  localStorage.removeItem("yia.ui-language");
+  localStorage.setItem("yia.ui-language", "zh-CN");
   const fetchMock = vi.fn((input: string, _init?: RequestInit) => {
     if (input.endsWith("/videos/video-1/evidence")) return response({ evidence: [{
       evidence_id: "evidence-1", artifact_id: "artifact-1", source_language: "en",
@@ -717,7 +717,7 @@ test.each([
 });
 
 test("Chinese Content explains an invalid local Summary without leaking job codes", async () => {
-  localStorage.removeItem("yia.ui-language");
+  localStorage.setItem("yia.ui-language", "zh-CN");
   vi.stubGlobal("fetch", vi.fn((input: string) => {
     if (input.endsWith("/videos/video-1/evidence")) return response({ evidence: [] });
     if (input.endsWith("/videos/video-1")) return response({
@@ -2773,7 +2773,7 @@ test.each([
 });
 
 test("Chinese Backup explains a block in Chinese instead of the backend English message", async () => {
-  localStorage.removeItem("yia.ui-language");
+  localStorage.setItem("yia.ui-language", "zh-CN");
   const defaultFetch = globalThis.fetch;
   vi.stubGlobal("fetch", vi.fn((path: string, init?: RequestInit) => path.endsWith("/backup-restore/status")
     ? response({ status: {

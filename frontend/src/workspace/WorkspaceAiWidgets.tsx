@@ -467,6 +467,8 @@ export type WorkspaceAiSettings = {
   cloud_model: string;
   cloud_key_configured: boolean;
   local_mlx_Whisper_ready?: boolean;
+  whisper_runtime_installed?: boolean;
+  whisper_weights_ready?: boolean;
   active_whisper_slug?: string | null;
   curated_ollama_models?: CuratedOllamaModel[];
   curated_whisper_models?: CuratedWhisperModel[];
@@ -1219,6 +1221,12 @@ export function readWorkspaceAiSettings(raw: unknown): WorkspaceAiSettings | nul
     ...(typeof raw.local_mlx_Whisper_ready === "boolean"
       ? { local_mlx_Whisper_ready: raw.local_mlx_Whisper_ready }
       : {}),
+    ...(typeof raw.whisper_runtime_installed === "boolean"
+      ? { whisper_runtime_installed: raw.whisper_runtime_installed }
+      : {}),
+    ...(typeof raw.whisper_weights_ready === "boolean"
+      ? { whisper_weights_ready: raw.whisper_weights_ready }
+      : {}),
     ...(typeof raw.active_whisper_slug === "string"
       ? { active_whisper_slug: raw.active_whisper_slug }
       : {}),
@@ -1310,12 +1318,16 @@ export function downloadBase64ZipArchive(filename: string, archiveBase64: string
 export async function exportObsidianVaultBundle(
   scope: ObsidianBundleScope = "must_watch",
 ): Promise<ObsidianVaultBundleResult> {
+  const personalNotes = readAllPersonalNotes();
   const res = await api<{
     filename?: unknown;
     scope?: unknown;
     counts?: unknown;
     archive_base64?: unknown;
-  }>(`/workspace-ai/obsidian-bundle?scope=${encodeURIComponent(scope)}`);
+  }>(`/workspace-ai/obsidian-bundle?scope=${encodeURIComponent(scope)}`, {
+    method: "POST",
+    body: JSON.stringify({ scope, personal_notes: personalNotes }),
+  });
   const counts = isRec(res.counts) ? res.counts : {};
   const totalFiles = typeof counts.total_files === "number" ? counts.total_files : 0;
   const videoNotes = typeof counts.video_notes === "number" ? counts.video_notes : 0;
@@ -2812,18 +2824,62 @@ const FRAME_KIND_LABELS: Record<string, { zh: string; en: string }> = {
   OTHER: { zh: "画面", en: "Frame" },
 };
 
+function useElapsedSeconds(active: boolean): number {
+  const [elapsed, setElapsed] = useState(0);
+  useEffect(() => {
+    if (!active) {
+      setElapsed(0);
+      return;
+    }
+    setElapsed(0);
+    const timer = window.setInterval(() => {
+      setElapsed((prev) => prev + 1);
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [active]);
+  return elapsed;
+}
+
+function generateClientRequestId(prefix: string): string {
+  const rand =
+    typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+      ? crypto.randomUUID().replace(/-/g, "").slice(0, 16)
+      : `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+  return `${prefix}-${rand}`;
+}
+
+function fireAndForgetRequestCancel(requestId: string | null | undefined) {
+  const clean = (requestId ?? "").trim();
+  if (!clean) return;
+  try {
+    void fetch(`/api/v1/workspace-ai/requests/${encodeURIComponent(clean)}/cancel`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-YIA-Request": "local-ui",
+      },
+      body: "{}",
+      keepalive: true,
+    }).catch(() => {});
+  } catch {
+    // ignore background cancellation errors
+  }
+}
+
 export function WorkspaceVisualKeyframePanel({
   videoId,
   isLocalVideo,
   ffmpegAvailable,
   visualAnalysis,
   onCompleted,
+  onSeekSeconds,
 }: {
   videoId: string;
   isLocalVideo: boolean;
   ffmpegAvailable?: boolean;
   visualAnalysis: VideoVisualAnalysis | null;
   onCompleted: () => void;
+  onSeekSeconds?: (seconds: number) => void;
 }) {
   const { language } = useUiLanguage();
   const zh = language === "zh-CN";
@@ -2831,6 +2887,7 @@ export function WorkspaceVisualKeyframePanel({
     visualAnalysis,
   );
   const [busy, setBusy] = useState(false);
+  const [statusNotice, setStatusNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [errorAction, setErrorAction] = useState<{ label: string; href: string } | null>(
     null,
@@ -2841,6 +2898,15 @@ export function WorkspaceVisualKeyframePanel({
   const closeBtnRef = useRef<HTMLButtonElement | null>(null);
   const returnFocusRef = useRef<HTMLElement | null>(null);
   const prevActiveIndexRef = useRef<number | null>(null);
+  const visualAbortRef = useRef<AbortController | null>(null);
+  const visualRequestIdRef = useRef<string | null>(null);
+  const elapsedSeconds = useElapsedSeconds(busy);
+
+  useEffect(() => () => {
+    fireAndForgetRequestCancel(visualRequestIdRef.current);
+    visualRequestIdRef.current = null;
+    visualAbortRef.current?.abort();
+  }, []);
 
   const analysisKey = visualAnalysis
     ? `${visualAnalysis.video_id}|${visualAnalysis.updated_at}|${visualAnalysis.frame_count}`
@@ -2935,13 +3001,21 @@ export function WorkspaceVisualKeyframePanel({
 
   const runVisualAnalysis = async () => {
     if (busy || ffmpegAvailable === false) return;
+    fireAndForgetRequestCancel(visualRequestIdRef.current);
+    visualAbortRef.current?.abort();
+    const controller = new AbortController();
+    const reqId = generateClientRequestId("vis");
+    visualAbortRef.current = controller;
+    visualRequestIdRef.current = reqId;
     setBusy(true);
+    setStatusNotice(null);
     setError(null);
     setErrorAction(null);
     try {
       const res = await post<{ analysis?: unknown }>(
         `/workspace-ai/videos/${encodeURIComponent(videoId)}/visual-analysis`,
-        {},
+        { client_request_id: reqId },
+        { signal: controller.signal },
       );
       const parsed = readVideoVisualAnalysis(res?.analysis);
       if (parsed) {
@@ -2949,6 +3023,13 @@ export function WorkspaceVisualKeyframePanel({
       }
       onCompleted();
     } catch (err) {
+      if (
+        (err instanceof DOMException && err.name === "AbortError") ||
+        (err instanceof ApiRequestError && err.code === "REQUEST_CANCELLED")
+      ) {
+        setStatusNotice(zh ? "已取消本次关键画面分析。" : "Visual analysis cancelled.");
+        return;
+      }
       const code = err instanceof ApiRequestError ? err.code : undefined;
       const serverMsg =
         err instanceof ApiRequestError
@@ -3001,9 +3082,26 @@ export function WorkspaceVisualKeyframePanel({
         });
       }
     } finally {
+      if (visualAbortRef.current === controller) {
+        visualAbortRef.current = null;
+      }
+      if (visualRequestIdRef.current === reqId) {
+        visualRequestIdRef.current = null;
+      }
       setBusy(false);
     }
   };
+
+  const cancelVisualAnalysis = () => {
+    const activeReqId = visualRequestIdRef.current;
+    visualRequestIdRef.current = null;
+    fireAndForgetRequestCancel(activeReqId);
+    visualAbortRef.current?.abort();
+  };
+
+  const hasAnyTranscript = Boolean(
+    analysis?.frames.some((frame) => frame.nearby_transcript.trim().length > 0),
+  );
 
   const activeFrame =
     activeIndex !== null && activeIndex >= 0 && activeIndex < visibleFrames.length
@@ -3012,16 +3110,28 @@ export function WorkspaceVisualKeyframePanel({
 
   const packHref = `/api/v1/workspace-ai/videos/${encodeURIComponent(videoId)}/visual-pack.zip`;
 
+  const panelAriaLabel = analysis
+    ? hasAnyTranscript
+      ? zh
+        ? "关键画面与字幕融合分析"
+        : "Visual Keyframe & Transcript Fusion"
+      : zh
+        ? "关键画面视觉分析（无字幕）"
+        : "Key Video Frames Visual Analysis (No transcript)"
+    : zh
+      ? "关键画面视觉分析"
+      : "Visual Keyframe Analysis";
+
   return (
     <section
       className="visual-keyframe-panel"
-      aria-label={zh ? "关键画面与字幕融合分析" : "Visual Keyframe & Transcript Fusion"}
+      aria-label={panelAriaLabel}
     >
       {!analysis ? (
         <div className="visual-keyframe-idle">
           <div className="visual-keyframe-idle-copy">
             <h3 className="visual-keyframe-heading">
-              {zh ? "关键画面与字幕融合分析" : "Key Video Frames & Transcript Fusion"}
+              {zh ? "关键画面视觉分析" : "Visual Keyframe Analysis"}
             </h3>
             <p className="visual-keyframe-subcopy">
               {ffmpegAvailable === false
@@ -3029,8 +3139,8 @@ export function WorkspaceVisualKeyframePanel({
                   ? "未检测到本机 ffmpeg，安装 ffmpeg 后即可按场景切换自动提取 PPT/架构图关键帧。"
                   : "Install ffmpeg to enable scene-change keyframe extraction."
                 : zh
-                  ? "仅针对当前视频按需抽帧并去重，结合原话字幕识别 PPT、图表与架构细节（零后台静默扣费）。"
-                  : "On-demand scene keyframe extraction fused with spoken transcript context (zero background spend)."}
+                  ? "仅针对当前视频按需抽帧并去重，识别 PPT、图表与架构细节；若视频已转写字幕则自动结合原话解读（零后台静默扣费）。"
+                  : "On-demand scene keyframe extraction for slides, charts, and diagrams; fuses transcript context when available (zero background spend)."}
             </p>
           </div>
           <div className="visual-keyframe-actions">
@@ -3046,12 +3156,21 @@ export function WorkspaceVisualKeyframePanel({
               <PhosphorIcon name="sparkle" size={13} />
               {busy
                 ? zh
-                  ? "正在提取关键画面并融合解读…"
-                  : "Extracting frames & analyzing…"
+                  ? `正在提取关键画面并解读… (${elapsedSeconds}s)`
+                  : `Extracting frames & analyzing… (${elapsedSeconds}s)`
                 : zh
                   ? "结合画面分析关键帧"
                   : "Analyze key frames"}
             </button>
+            {busy ? (
+              <button
+                type="button"
+                className="button button-ghost button-small"
+                onClick={cancelVisualAnalysis}
+              >
+                {zh ? "取消" : "Cancel"}
+              </button>
+            ) : null}
           </div>
         </div>
       ) : (
@@ -3059,7 +3178,13 @@ export function WorkspaceVisualKeyframePanel({
           <div className="visual-keyframe-header">
             <div className="visual-keyframe-title-row">
               <h3 className="visual-keyframe-heading">
-                {zh ? "关键画面与字幕融合解读" : "Key Frames & Visual Insights"}
+                {hasAnyTranscript
+                  ? zh
+                    ? "关键画面与字幕融合解读"
+                    : "Key Frames & Visual Insights"
+                  : zh
+                    ? "关键画面视觉解读（无字幕）"
+                    : "Key Frames Visual Insights (No transcript)"}
               </h3>
               <span className="visual-keyframe-meta-pill">
                 {zh
@@ -3108,12 +3233,21 @@ export function WorkspaceVisualKeyframePanel({
               >
                 {busy
                   ? zh
-                    ? "正在提取关键画面并融合解读…"
-                    : "Re-analyzing frames…"
+                    ? `正在重新分析… (${elapsedSeconds}s)`
+                    : `Re-analyzing… (${elapsedSeconds}s)`
                   : zh
                     ? "重新分析画面"
                     : "Re-analyze frames"}
               </button>
+              {busy ? (
+                <button
+                  type="button"
+                  className="button button-ghost button-small"
+                  onClick={cancelVisualAnalysis}
+                >
+                  {zh ? "取消" : "Cancel"}
+                </button>
+              ) : null}
             </div>
           </div>
 
@@ -3132,41 +3266,58 @@ export function WorkspaceVisualKeyframePanel({
             {visibleFrames.map((frame, idx) => {
               const kindEntry = FRAME_KIND_LABELS[frame.frame_kind] ?? FRAME_KIND_LABELS.OTHER;
               const kindLabel = zh ? kindEntry.zh : kindEntry.en;
+              const seekSeconds = Math.max(0, Math.floor(frame.timestamp_ms / 1000));
               return (
-                <button
-                  key={frame.frame_id}
-                  type="button"
-                  className="visual-keyframe-card"
-                  onClick={(e) => {
-                    returnFocusRef.current = e.currentTarget;
-                    setActiveIndex(idx);
-                  }}
-                >
-                  <div className="visual-keyframe-thumb-wrap">
-                    <img
-                      className="visual-keyframe-thumb"
-                      src={frame.image_url}
-                      alt={`${frame.timestamp_label} ${frame.title_zh}`}
-                      loading="lazy"
-                    />
-                    <span className="visual-keyframe-timecode">{frame.timestamp_label}</span>
-                    <span className="visual-keyframe-kind-badge">{kindLabel}</span>
-                  </div>
-                  <div className="visual-keyframe-card-body">
-                    <p className="visual-keyframe-card-title">{frame.title_zh}</p>
-                    <p className="visual-keyframe-card-detail">{frame.visual_detail_zh}</p>
-                    {frame.transcript_fusion_zh ? (
-                      <p className="visual-keyframe-card-fusion">
-                        {frame.transcript_fusion_zh}
-                      </p>
-                    ) : null}
-                  </div>
-                </button>
+                <div className="visual-keyframe-card-slot" key={frame.frame_id}>
+                  <button
+                    type="button"
+                    className="visual-keyframe-card"
+                    onClick={(e) => {
+                      returnFocusRef.current = e.currentTarget;
+                      setActiveIndex(idx);
+                    }}
+                  >
+                    <div className="visual-keyframe-thumb-wrap">
+                      <img
+                        className="visual-keyframe-thumb"
+                        src={frame.image_url}
+                        alt={`${frame.timestamp_label} ${frame.title_zh}`}
+                        loading="lazy"
+                      />
+                      <span className="visual-keyframe-timecode">{frame.timestamp_label}</span>
+                      <span className="visual-keyframe-kind-badge">{kindLabel}</span>
+                    </div>
+                    <div className="visual-keyframe-card-body">
+                      <p className="visual-keyframe-card-title">{frame.title_zh}</p>
+                      <p className="visual-keyframe-card-detail">{frame.visual_detail_zh}</p>
+                      {frame.transcript_fusion_zh ? (
+                        <p className="visual-keyframe-card-fusion">
+                          {frame.transcript_fusion_zh}
+                        </p>
+                      ) : null}
+                    </div>
+                  </button>
+                  {onSeekSeconds ? (
+                    <button
+                      type="button"
+                      className="button button-ghost button-small visual-keyframe-seek-btn"
+                      onClick={() => onSeekSeconds(seekSeconds)}
+                    >
+                      {zh ? `跳至 ${frame.timestamp_label} 播放` : `Jump to ${frame.timestamp_label}`}
+                    </button>
+                  ) : null}
+                </div>
               );
             })}
           </div>
         </>
       )}
+
+      {statusNotice ? (
+        <p className="hint" role="status">
+          {statusNotice}
+        </p>
+      ) : null}
 
       {error ? (
         <p className="form-error" role="alert">
@@ -3221,9 +3372,34 @@ export function WorkspaceVisualKeyframePanel({
               </p>
               {activeFrame.transcript_fusion_zh ? (
                 <p className="visual-keyframe-card-detail">
-                  <strong>{zh ? "音画融合：" : "Transcript fusion: "}</strong>
+                  <strong>
+                    {hasAnyTranscript
+                      ? zh
+                        ? "音画融合："
+                        : "Transcript fusion: "
+                      : zh
+                        ? "画面补充说明："
+                        : "Visual notes: "}
+                  </strong>
                   {activeFrame.transcript_fusion_zh}
                 </p>
+              ) : null}
+              {onSeekSeconds ? (
+                <div className="button-row">
+                  <button
+                    type="button"
+                    className="button button-secondary button-small"
+                    onClick={() => {
+                      const targetSec = Math.max(0, Math.floor(activeFrame.timestamp_ms / 1000));
+                      setActiveIndex(null);
+                      onSeekSeconds(targetSec);
+                    }}
+                  >
+                    {zh
+                      ? `跳至 ${activeFrame.timestamp_label} 播放`
+                      : `Jump player to ${activeFrame.timestamp_label}`}
+                  </button>
+                </div>
               ) : null}
               {activeFrame.nearby_transcript ? (
                 <p className="visual-keyframe-card-fusion">
@@ -3715,8 +3891,18 @@ export function WorkspaceAiResearchPanel({
   const [sessionSearch, setSessionSearch] = useState("");
   const [pinnedOnlyHistory, setPinnedOnlyHistory] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [askStatusNotice, setAskStatusNotice] = useState<string | null>(null);
   const [sessionMutatingId, setSessionMutatingId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const researchAbortRef = useRef<AbortController | null>(null);
+  const researchRequestIdRef = useRef<string | null>(null);
+  const askElapsedSeconds = useElapsedSeconds(busy);
+
+  useEffect(() => () => {
+    fireAndForgetRequestCancel(researchRequestIdRef.current);
+    researchRequestIdRef.current = null;
+    researchAbortRef.current?.abort();
+  }, []);
   const [copied, setCopied] = useState(false);
   const [copiedPlain, setCopiedPlain] = useState(false);
   const [clipboardCopyError, setClipboardCopyError] = useState<string | null>(null);
@@ -4031,10 +4217,20 @@ export function WorkspaceAiResearchPanel({
     if (expandAll) {
       resetAllScopes();
     }
+    fireAndForgetRequestCancel(researchRequestIdRef.current);
+    researchAbortRef.current?.abort();
+    const controller = new AbortController();
+    const reqId = generateClientRequestId("qa");
+    researchAbortRef.current = controller;
+    researchRequestIdRef.current = reqId;
     setBusy(true);
+    setAskStatusNotice(null);
     setError(null);
     try {
-      const payload: Record<string, unknown> = { question: clean };
+      const payload: Record<string, unknown> = {
+        question: clean,
+        client_request_id: reqId,
+      };
       if (!expandAll) {
         if (selectedVideoIds.length > 0) {
           payload.video_ids = selectedVideoIds;
@@ -4044,7 +4240,11 @@ export function WorkspaceAiResearchPanel({
           if (selectedTopic) payload.topic_cluster = selectedTopic;
         }
       }
-      const res = await post<{ session?: unknown }>("/workspace-ai/research/ask", payload);
+      const res = await post<{ session?: unknown }>(
+        "/workspace-ai/research/ask",
+        payload,
+        { signal: controller.signal },
+      );
       const session = readAiResearchSession(res.session);
       if (!session) throw new Error("INVALID_SESSION");
       setActiveSession(session);
@@ -4056,6 +4256,13 @@ export function WorkspaceAiResearchPanel({
       );
       setQuestionInput("");
     } catch (err) {
+      if (
+        (err instanceof DOMException && err.name === "AbortError") ||
+        (err instanceof ApiRequestError && err.code === "REQUEST_CANCELLED")
+      ) {
+        setAskStatusNotice(zh ? "已取消本次跨来源提问。" : "Research query cancelled.");
+        return;
+      }
       const code = err instanceof ApiRequestError ? err.code : undefined;
       setError(
         code === "NO_GROUNDED_CONTENT" || code === "INSUFFICIENT_MATERIAL"
@@ -4075,8 +4282,21 @@ export function WorkspaceAiResearchPanel({
             : "Cross-video AI Q&A could not complete.",
       );
     } finally {
+      if (researchAbortRef.current === controller) {
+        researchAbortRef.current = null;
+      }
+      if (researchRequestIdRef.current === reqId) {
+        researchRequestIdRef.current = null;
+      }
       setBusy(false);
     }
+  };
+
+  const cancelAsk = () => {
+    const activeReqId = researchRequestIdRef.current;
+    researchRequestIdRef.current = null;
+    fireAndForgetRequestCancel(activeReqId);
+    researchAbortRef.current?.abort();
   };
 
   const handleSubmit = (event: FormEvent) => {
@@ -4620,9 +4840,29 @@ export function WorkspaceAiResearchPanel({
           ) : null}
         </div>
         <button type="submit" className="button button-primary" disabled={busy || isEmptyLibrary || !questionInput.trim()}>
-          {busy ? (zh ? "正在检索并推演…" : "Synthesizing…") : zh ? "AI 提问" : "Ask AI"}
+          {busy
+            ? zh
+              ? `正在检索并推演… (${askElapsedSeconds}s)`
+              : `Synthesizing… (${askElapsedSeconds}s)`
+            : zh
+              ? "AI 提问"
+              : "Ask AI"}
         </button>
+        {busy ? (
+          <button
+            type="button"
+            className="button button-ghost button-small"
+            onClick={cancelAsk}
+          >
+            {zh ? "取消" : "Cancel"}
+          </button>
+        ) : null}
       </form>
+      {askStatusNotice ? (
+        <p className="hint" role="status">
+          {askStatusNotice}
+        </p>
+      ) : null}
 
       {isEmptyLibrary ? (
         <div className="research-empty-library-guide" role="status">
@@ -5578,6 +5818,8 @@ type WhisperDownloadProgress = {
   current_file: string;
   completed_files: number;
   total_files: number;
+  completed_bytes?: number;
+  total_bytes?: number;
   percent: number;
   error: string | null;
 };
@@ -6926,13 +7168,25 @@ export function WorkspaceAiSettingsPanel({
   );
 }
 
+function formatByteSize(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return "0 MB";
+  const mb = bytes / (1024 * 1024);
+  if (mb >= 100) return `${Math.round(mb)} MB`;
+  if (mb >= 1) return `${mb.toFixed(1)} MB`;
+  return `${Math.max(1, Math.round(bytes / 1024))} KB`;
+}
+
 export function WhisperQuickDownloadPanel({
   ready,
+  runtimeInstalled,
+  weightsReady,
   activeSlug,
   catalog,
   onReady,
 }: {
   ready?: boolean;
+  runtimeInstalled?: boolean;
+  weightsReady?: boolean;
   activeSlug?: string | null;
   catalog?: CuratedWhisperModel[];
   onReady?: () => void;
@@ -6944,6 +7198,7 @@ export function WhisperQuickDownloadPanel({
   const [status, setStatus] = useState<WhisperDownloadProgress | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [doneMsg, setDoneMsg] = useState<string | null>(null);
+  const [runtimeWarning, setRuntimeWarning] = useState<string | null>(null);
 
   useEffect(() => {
     const syncScroll = () => {
@@ -6959,6 +7214,36 @@ export function WhisperQuickDownloadPanel({
   }, []);
 
   useEffect(() => {
+    let cancelled = false;
+    void (async () => {
+      try {
+        const current = await api<WhisperDownloadProgress>("/workspace-ai/whisper/download-status");
+        if (cancelled || !current) return;
+        if (current.state === "downloading" || current.state === "verifying") {
+          setStatus(current);
+        } else if (current.state === "runtime_missing") {
+          setStatus(current);
+          setRuntimeWarning(
+            current.error ||
+              (zh
+                ? "模型权重已校验保存，但当前 Python 环境缺少 mlx-whisper 运行时，暂不可直接转写本地音视频。"
+                : "Model weights saved, but the mlx-whisper runtime is missing in the current environment."),
+          );
+        } else if (current.state === "failed" && current.error) {
+          setStatus(current);
+          setError(current.error);
+        }
+      } catch {
+        // ignore initial status fetch failures
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  useEffect(() => {
     if (!status || !["downloading", "verifying"].includes(status.state)) return;
     let active = true;
     const timer = setTimeout(async () => {
@@ -6967,10 +7252,19 @@ export function WhisperQuickDownloadPanel({
         if (!active) return;
         setStatus(next);
         if (next.state === "succeeded") {
+          setRuntimeWarning(null);
           setDoneMsg(
             zh
               ? `✅ 已下载并自动配置 ${next.slug}，现在可直接转写无字幕本地音视频。`
               : `✅ Downloaded and configured ${next.slug}. Ready for offline transcription.`,
+          );
+          onReady?.();
+        } else if (next.state === "runtime_missing") {
+          setRuntimeWarning(
+            next.error ||
+              (zh
+                ? "模型权重已校验保存，但当前 Python 环境缺少 mlx-whisper 运行时，暂不可直接转写本地音视频。"
+                : "Model weights saved, but mlx-whisper runtime is not installed."),
           );
           onReady?.();
         } else if (next.state === "failed" && next.error) {
@@ -6990,6 +7284,7 @@ export function WhisperQuickDownloadPanel({
   const startDownload = async (modelId: string) => {
     setError(null);
     setDoneMsg(null);
+    setRuntimeWarning(null);
     try {
       const next = await post<WhisperDownloadProgress>("/workspace-ai/whisper/download", {
         model_id: modelId,
@@ -7009,6 +7304,10 @@ export function WhisperQuickDownloadPanel({
 
   const models = catalog && catalog.length > 0 ? catalog : DEFAULT_CURATED_WHISPER;
   const isBusy = Boolean(status && ["downloading", "verifying"].includes(status.state));
+  const showRuntimeMissingBadge =
+    !ready &&
+    (status?.state === "runtime_missing" ||
+      (weightsReady === true && runtimeInstalled === false));
 
   return (
     <section
@@ -7027,9 +7326,13 @@ export function WhisperQuickDownloadPanel({
             ? zh
               ? `✅ 已就绪${activeSlug ? ` · ${activeSlug}` : ""}`
               : `✅ Ready${activeSlug ? ` · ${activeSlug}` : ""}`
-            : zh
-              ? "未安装（仅无字幕本地音视频需要）"
-              : "Not installed (only for uncaptioned local media)"}
+            : showRuntimeMissingBadge
+              ? zh
+                ? `⚠️ 缺少运行时（仅已存权重${activeSlug ? ` · ${activeSlug}` : ""}）`
+                : `⚠️ Missing mlx-whisper runtime (weights only${activeSlug ? ` · ${activeSlug}` : ""})`
+              : zh
+                ? "未安装（仅无字幕本地音视频需要）"
+                : "Not installed (only for uncaptioned local media)"}
         </span>
       </div>
       <p className="hint">
@@ -7111,6 +7414,9 @@ export function WhisperQuickDownloadPanel({
               {status.total_files > 0
                 ? ` (${status.completed_files}/${status.total_files})`
                 : ""}
+              {(status.total_bytes ?? 0) > 0
+                ? ` · ${formatByteSize(status.completed_bytes ?? 0)} / ${formatByteSize(status.total_bytes ?? 0)}`
+                : ""}
             </span>
             <span className="tabular-nums">{status.percent}%</span>
           </div>
@@ -7120,6 +7426,11 @@ export function WhisperQuickDownloadPanel({
         </div>
       ) : null}
 
+      {runtimeWarning ? (
+        <p className="form-notice-muted" role="alert">
+          {runtimeWarning}
+        </p>
+      ) : null}
       {doneMsg ? <p role="status">{doneMsg}</p> : null}
       {error ? (
         <p className="form-error" role="alert">

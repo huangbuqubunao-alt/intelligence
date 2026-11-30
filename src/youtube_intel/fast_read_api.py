@@ -165,6 +165,9 @@ _WS_AI_QA_DELETE_POST_ROUTE = re.compile(
 _WS_AI_QA_ITEM_ROUTE = re.compile(
     r"^/api/v1/workspace-ai/research/sessions/([^/]+)$"
 )
+_WS_AI_REQUEST_CANCEL_ROUTE = re.compile(
+    r"^/api/v1/workspace-ai/requests/([^/]+)/cancel$"
+)
 _YT_VIDEO_ID = re.compile(r"^[A-Za-z0-9_-]{11}$")
 _INLINE_HASH_MAX_BYTES = 65_536
 _INLINE_DIGEST_MEMO_LOCK = threading.Lock()
@@ -2501,6 +2504,13 @@ class FastReadApiApplication:
             if route == "/api/v1/workspace-ai/research/ask" and method == "POST":
                 data = self._inner._body(body)
                 return HTTPStatus.OK, self._workspace_hub.ask_research_question(data)
+            cancel_m = _WS_AI_REQUEST_CANCEL_ROUTE.fullmatch(route)
+            if cancel_m is not None and method == "POST":
+                if body.strip():
+                    self._inner._body(body)
+                return HTTPStatus.OK, self._workspace_hub.cancel_client_request(
+                    unquote(cancel_m[1])
+                )
             if route == "/api/v1/workspace-ai/weekly-brief" and method == "GET":
                 q_params = parse_qs(query, keep_blank_values=False) if query else {}
                 vals = q_params.get("brief_id")
@@ -2524,11 +2534,26 @@ class FastReadApiApplication:
                 )
             if route == "/api/v1/workspace-ai/backup" and method == "GET":
                 return HTTPStatus.OK, self._workspace_hub.export_backup_snapshot()
-            if route == "/api/v1/workspace-ai/obsidian-bundle" and method == "GET":
+            if route == "/api/v1/workspace-ai/obsidian-bundle" and method in {"GET", "POST"}:
                 q_params = parse_qs(query, keep_blank_values=False) if query else {}
                 req_scope = (q_params.get("scope") or ["must_watch"])[0]
+                personal_notes: dict[str, object] | None = None
+                if method == "POST" and body.strip():
+                    req_data = self._inner._body_with_limit(
+                        body, max_bytes=MAX_WORKSPACE_AI_BACKUP_BYTES
+                    )
+                    if isinstance(req_data, dict):
+                        if (
+                            isinstance(req_data.get("scope"), str)
+                            and str(req_data.get("scope")).strip()
+                        ):
+                            req_scope = str(req_data["scope"]).strip()
+                        raw_pn = req_data.get("personal_notes")
+                        if isinstance(raw_pn, dict):
+                            personal_notes = raw_pn
                 return HTTPStatus.OK, self._workspace_hub.export_obsidian_vault_bundle(
-                    scope=req_scope
+                    scope=req_scope,
+                    personal_notes=personal_notes,
                 )
             if route == "/api/v1/workspace-ai/restore" and method == "POST":
                 data = self._inner._body_with_limit(
@@ -2594,8 +2619,17 @@ class FastReadApiApplication:
                     )
                     if isinstance(raw_max, bool) or not isinstance(raw_max, int):
                         raise ValueError("max_frames must be an integer.")
+                    raw_req_id = (
+                        req_data.get("client_request_id")
+                        if isinstance(req_data, dict)
+                        else None
+                    )
+                    if raw_req_id is not None and not isinstance(raw_req_id, str):
+                        raise ValueError("client_request_id must be a string.")
                     return HTTPStatus.OK, self._workspace_hub.analyze_video_keyframes(
-                        vid, max_frames=raw_max
+                        vid,
+                        max_frames=raw_max,
+                        client_request_id=raw_req_id,
                     )
                 raise ApiError(HTTPStatus.NOT_FOUND, "NOT_FOUND", "Route was not found.")
             qa_pin_m = _WS_AI_QA_PIN_ROUTE.fullmatch(route)

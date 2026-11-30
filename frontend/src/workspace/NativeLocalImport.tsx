@@ -87,20 +87,23 @@ export function NativeLocalImport({ available, onClose, onSaved, onImported, onY
   return <div className="overlay"><section className="modal local-import" role="dialog" aria-modal="true" aria-labelledby="native-local-title">
     <div className="modal-head"><h2 id="native-local-title">{t("Add local files")}</h2><button className="button button-ghost" disabled={pending} onClick={() => void close()}>{t(busy && job?.state === "IMPORTING" ? "Continue in background" : "Cancel")}</button></div>
     <div className="button-row" aria-label={t("Source provider")}><button className="button button-secondary" disabled={busy || pending} onClick={onYouTube}>YouTube / Bilibili</button><button className="button button-primary" aria-pressed="true" disabled={busy}>{t("Local files")}</button>{onBilibili && <button className="button button-secondary" disabled={busy || pending} onClick={onBilibili}>{t("Bilibili")}</button>}</div>
-    <p>{t("Choose files in the macOS selector. Intelligence creates independent local snapshots; file contents are not uploaded through the browser.")}</p>
+    {available === false && onUseBrowserUpload ? (
+      <p>
+        {zh
+          ? "当前为浏览器工作区模式：点击下方按钮即可通过本机 127.0.0.1 直接导入本地文件（支持拖拽，数据不会上传至任何云端）。"
+          : "Browser workspace mode: click below to import local files directly via 127.0.0.1 without sending anything to the cloud."}
+      </p>
+    ) : (
+      <p>{t("Choose files in the macOS selector. Intelligence creates independent local snapshots; file contents are not uploaded through the browser.")}</p>
+    )}
     <p className="hint">{t("TXT / MD: UTF-8, up to 2 MiB. Audio / video: up to 2 GiB. Media duration: up to four hours. Everything stays on this device.")}</p>
     <p className="hint">{t("Importing a video saves the file. Transcript, Summary and Evidence require usable source text. You can also import an existing TXT or MD transcript; no cloud service is used for local transcription.")}</p>
     <button className="button button-ghost" disabled={busy || pending} onClick={() => void close().then(() => { scheduleSafeHashUpdate("Settings/transcription"); })}>{t("Set up local transcription")}</button>
     {available === null && <p role="status">{t("Checking native file selection…")}</p>}
     {available === false && (
       <>
-        {onUseBrowserUpload && (
+        {onUseBrowserUpload ? (
           <div className="native-browser-fallback-callout">
-            <p className="hint">
-              {zh
-                ? "浏览器直接上传（推荐 · 支持拖拽 .md / .txt / 音视频，数据仅留在本机 127.0.0.1，不经云端）："
-                : "Browser direct upload (Recommended — supports drag & drop, stays on 127.0.0.1, never leaves this device):"}
-            </p>
             <button
               type="button"
               className="button button-primary"
@@ -112,9 +115,13 @@ export function NativeLocalImport({ available, onClose, onSaved, onImported, onY
                 : "Use browser local upload (.md / .txt / media)"}
             </button>
           </div>
-        )}
+        ) : null}
         <p role="alert" className="form-notice-muted">
-          {t("Native file selection is unavailable. Reopen Intelligence using its current launcher.")}
+          {onUseBrowserUpload
+            ? zh
+              ? "原生文件选择不可用（无需重启，直接使用上方「浏览器本地上传」即可导入本机 127.0.0.1）。"
+              : "Native file selection is unavailable in this browser tab (only active when opened via the current launcher); use browser local upload above instead—no restart needed."
+            : t("Native file selection is unavailable. Reopen Intelligence using its current launcher.")}
         </p>
       </>
     )}

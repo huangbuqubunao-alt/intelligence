@@ -59,6 +59,8 @@ class WorkspacePreflight:
     web_dir: Path
     ollama_vision_ready: bool | None = None
     ollama_vision_models: tuple[str, ...] = ()
+    asr_engine_available: bool | None = None
+    asr_engine_label: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -110,6 +112,8 @@ def collect_workspace_preflight(
                 continue
             if _infer_ollama_model_vision_by_name(model_name) is True:
                 vision_models.append(model_name)
+    asr_available = importlib.util.find_spec("mlx_whisper") is not None
+    asr_label = "mlx-whisper" if asr_available else "not installed (pip install mlx-whisper)"
     return WorkspacePreflight(
         platform_supported=importlib.util.find_spec("fcntl") is not None,
         frontend_ready=(resolved_web / "index.html").is_file(),
@@ -120,6 +124,8 @@ def collect_workspace_preflight(
         web_dir=resolved_web,
         ollama_vision_ready=bool(vision_models),
         ollama_vision_models=tuple(vision_models),
+        asr_engine_available=asr_available,
+        asr_engine_label=asr_label,
     )
 
 
@@ -362,6 +368,8 @@ def _format_readiness_verdict(pf: WorkspacePreflight, *, serve_web: bool) -> str
         gaps.append("yt-dlp")
     if not pf.ffmpeg_available:
         gaps.append("ffmpeg")
+    if pf.asr_engine_available is False:
+        gaps.append("local Whisper ASR")
     if gaps:
         if pf.ollama_reachable and pf.ollama_models and not vision_ready:
             return (
@@ -369,6 +377,12 @@ def _format_readiness_verdict(pf: WorkspacePreflight, *, serve_web: bool) -> str
                 "for text AI & browsing; frame extraction (`ffmpeg`) is "
                 f"{'ready' if pf.ffmpeg_available else 'missing'}, while current Ollama models are text-only "
                 f"(setup: {', '.join(gaps)} — pull e.g. `gemma3:4b` or `qwen3.5:9b` for visual interpretation)."
+            )
+        if gaps == ["local Whisper ASR"]:
+            return (
+                "[READY WITH WARNINGS] Launchable now (`uv run youtube-intel start`) "
+                "— core AI, captioned media & visual keyframes are ready; uncaptioned local audio/video "
+                "transcription requires optional setup (local Whisper ASR: `mlx-whisper`)."
             )
         return (
             "[READY WITH WARNINGS] Launchable now (`uv run youtube-intel start`) "
@@ -441,9 +455,18 @@ def format_startup_banner(
             else "    [WARN] yt-dlp     : Missing from Python env; reinstall deps via: uv sync"
         ),
         (
-            "    [OK]   ffmpeg     : Installed (audio/video import, transcription & frame extraction ready)"
+            "    [OK]   ffmpeg     : Installed (audio/video import & frame extraction ready)"
             if pf.ffmpeg_available
             else "    [WARN] ffmpeg     : Optional media tool missing (needed for .mp4/.m4a import & frame extraction); install via `brew install ffmpeg` or `apt install ffmpeg`"
+        ),
+        *(
+            ()
+            if pf.asr_engine_available is None
+            else (
+                f"    [OK]   Speech ASR : Local speech transcription runtime ready ({pf.asr_engine_label or 'mlx-whisper'})"
+                if pf.asr_engine_available
+                else "    [WARN] Speech ASR : Local Whisper runtime missing (captioned MP4/URL/Markdown work now; install `mlx-whisper` for uncaptioned audio/video)",
+            )
         ),
         f"  Readiness / 就绪结论 : {_format_readiness_verdict(pf, serve_web=serve_web)}",
         "  15-Min Verification / 15分钟体验指南:",
