@@ -95,6 +95,40 @@ describe("UX Audit Remediation (2026-11-30 Chrome User Trial)", () => {
     expect(merged.match(/- \[ \] 共有待办/g)).toHaveLength(1);
   });
 
+  it("R2 P1-06: conflict merge preserves identical todos added under different headings while still deduping within same section", () => {
+    savePersonalNote("vid-heading-conflict", {
+      text: "公共标题",
+      tags: [],
+    });
+    const { rerender } = render(
+      <UiLanguageProvider>
+        <ReaderPersonalNoteCard videoId="vid-heading-conflict" />
+      </UiLanguageProvider>,
+    );
+    const textarea = screen.getByLabelText("我的思考与批注内容") as HTMLTextAreaElement;
+    fireEvent.change(textarea, {
+      target: {
+        value: "公共标题\n## 上午组\n- [ ] 各组校准\n## 午间组\n- [ ] 各组校准\n- [ ] 午间专有记录",
+      },
+    });
+    savePersonalNote("vid-heading-conflict", {
+      text: "公共标题\n## 上午组\n- [ ] 各组校准",
+      tags: [],
+    });
+    window.dispatchEvent(new StorageEvent("storage", { key: "yia.personal-notes.v1" }));
+    rerender(
+      <UiLanguageProvider>
+        <ReaderPersonalNoteCard videoId="vid-heading-conflict" />
+      </UiLanguageProvider>,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "合并并保留两边" }));
+    const merged = readPersonalNote("vid-heading-conflict")?.text ?? "";
+    expect(merged).toContain("## 上午组");
+    expect(merged).toContain("## 午间组");
+    expect(merged).toContain("- [ ] 午间专有记录");
+    expect(merged.match(/- \[ \] 各组校准/g)).toHaveLength(2);
+  });
+
   it("P1-03: exportObsidianVaultBundle sends local personal_notes via POST so Obsidian vault ZIP includes user notes & todos", async () => {
     savePersonalNote("doc-temp-1", {
       text: "实测结论\n- [ ] 核对上午温差 8°C",

@@ -72,16 +72,35 @@ function mergeConflictDrafts(
   if (commonPrefixCount > 0) {
     const sharedPrefix = remoteLines.slice(0, commonPrefixCount);
     const remoteTail = remoteLines.slice(commonPrefixCount);
-    const seenTailOrShared = new Set(
-      [...sharedPrefix, ...remoteTail]
-        .map((line) => line.trim())
-        .filter((line) => line.length > 0),
-    );
+    const trackHeading = (line: string, currentHeading: string): string =>
+      /^#{1,6}\s+/.test(line) ? line : currentHeading;
+    const seenScopedLines = new Set<string>();
+    let activeHeading = "";
+    for (const rawLine of [...sharedPrefix, ...remoteTail]) {
+      const clean = rawLine.trim();
+      if (!clean) continue;
+      activeHeading = trackHeading(clean, activeHeading);
+      if (!/^#{1,6}\s+/.test(clean)) {
+        seenScopedLines.add(`${activeHeading}\0${clean}`);
+      }
+    }
+    let localHeading = "";
+    for (const rawLine of sharedPrefix) {
+      const clean = rawLine.trim();
+      if (clean) {
+        localHeading = trackHeading(clean, localHeading);
+      }
+    }
     const uniqueLocalTail = localLines.slice(commonPrefixCount).filter((line) => {
       const clean = line.trim();
       if (!clean) return true;
-      if (seenTailOrShared.has(clean)) return false;
-      seenTailOrShared.add(clean);
+      localHeading = trackHeading(clean, localHeading);
+      if (/^#{1,6}\s+/.test(clean)) {
+        return true;
+      }
+      const scopedKey = `${localHeading}\0${clean}`;
+      if (seenScopedLines.has(scopedKey)) return false;
+      seenScopedLines.add(scopedKey);
       return true;
     });
     mergedText = [...sharedPrefix, ...remoteTail, ...uniqueLocalTail]

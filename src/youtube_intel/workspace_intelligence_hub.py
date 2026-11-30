@@ -270,6 +270,7 @@ _BILINGUAL_SYNONYM_GROUPS: tuple[tuple[str, ...], ...] = (
     ("多模态", "语音", "音频", "图像", "视频", "视觉", "实时", "对话", "multimodal", "voice", "audio", "image", "images", "video", "vision", "visual", "realtime", "live", "avatar"),
     ("代码", "编程", "编码", "开发", "开发者", "工程", "仓库", "重构", "code", "coding", "codex", "developer", "engineering", "software", "repo", "repository", "refactor"),
     ("模型", "推理", "训练", "微调", "上下文", "提示词", "记忆", "检索", "model", "models", "reasoning", "training", "finetune", "context", "prompt", "prompts", "memory", "rag", "retrieval"),
+    ("温差", "温度", "气温", "测温", "相差", "差值", "摄氏度", "华氏度", "读数", "实测", "暴晒", "阴凉", "上午", "午间", "因果", "推断", "temperature", "temperatures", "celsius", "difference", "reading", "readings", "causal"),
 )
 
 
@@ -1016,11 +1017,103 @@ _UNIT_CLASS_MAP: dict[str, str] = {
     "time": "event",
     "times": "event",
 }
+_MEASURE_UNIT_CLASS_MAP: dict[str, str] = {
+    "°c": "temp_c",
+    "℃": "temp_c",
+    "摄氏度": "temp_c",
+    "celsius": "temp_c",
+    "°f": "temp_f",
+    "℉": "temp_f",
+    "华氏度": "temp_f",
+    "fahrenheit": "temp_f",
+    "千米": "len_km",
+    "公里": "len_km",
+    "km": "len_km",
+    "kilometer": "len_km",
+    "kilometers": "len_km",
+    "kilometre": "len_km",
+    "kilometres": "len_km",
+    "厘米": "len_cm",
+    "cm": "len_cm",
+    "centimeter": "len_cm",
+    "centimeters": "len_cm",
+    "毫米": "len_mm",
+    "mm": "len_mm",
+    "millimeter": "len_mm",
+    "millimeters": "len_mm",
+    "微米": "len_um",
+    "um": "len_um",
+    "μm": "len_um",
+    "纳米": "len_nm",
+    "nm": "len_nm",
+    "米": "len_m",
+    "meter": "len_m",
+    "meters": "len_m",
+    "metre": "len_m",
+    "metres": "len_m",
+    "英里": "len_mi",
+    "mile": "len_mi",
+    "miles": "len_mi",
+    "英尺": "len_ft",
+    "feet": "len_ft",
+    "foot": "len_ft",
+    "ft": "len_ft",
+    "英寸": "len_in",
+    "inch": "len_in",
+    "inches": "len_in",
+    "px": "len_px",
+    "千克": "mass_kg",
+    "公斤": "mass_kg",
+    "kg": "mass_kg",
+    "kilogram": "mass_kg",
+    "kilograms": "mass_kg",
+    "毫克": "mass_mg",
+    "mg": "mass_mg",
+    "克": "mass_g",
+    "gram": "mass_g",
+    "grams": "mass_g",
+    "吨": "mass_t",
+    "ton": "mass_t",
+    "tons": "mass_t",
+    "tonne": "mass_t",
+    "tonnes": "mass_t",
+    "斤": "mass_jin",
+    "磅": "mass_lb",
+    "lb": "mass_lb",
+    "lbs": "mass_lb",
+    "毫升": "vol_ml",
+    "ml": "vol_ml",
+    "升": "vol_l",
+    "liter": "vol_l",
+    "liters": "vol_l",
+    "litre": "vol_l",
+    "litres": "vol_l",
+    "平方公里": "area_sqkm",
+    "平方千米": "area_sqkm",
+    "平方米": "area_sqm",
+    "㎡": "area_sqm",
+    "立方米": "vol_cbm",
+    "tb": "data_tb",
+    "gb": "data_gb",
+    "mb": "data_mb",
+    "kb": "data_kb",
+    "ghz": "freq_ghz",
+    "mhz": "freq_mhz",
+    "khz": "freq_khz",
+    "hz": "freq_hz",
+    "ms": "dur_ms",
+}
 _CN_UNIT_PAT = (
     r"小时|分钟|个月|星期|件|个|只|台|套|辆|本|篇|份|张|页|部|支|颗|块|项|条|种|次|轮|步|回|趟|笔|单|人|位|名|口|家|所|座|间|倍|成|折|天|日|周|月|年|岁|秒"
 )
 _EN_UNIT_PAT = (
     r"items?|pieces?|units?|persons?|people|users?|days?|weeks?|months?|years?|hours?|minutes?|seconds?|times?"
+)
+_MEASURE_UNIT_PAT = (
+    r"°\s*[cf]|℃|℉|摄氏度|华氏度|平方公里|平方千米|平方米|立方米|㎡|千米|公里|厘米|毫米|微米|纳米|千克|公斤|毫克|毫升|英里|英尺|英寸|米|克|吨|升|斤|磅|"
+    r"(?:kilometers?|kilometres?|centimeters?|millimeters?|meters?|metres?|celsius|fahrenheit|"
+    r"kilograms?|grams?|tonnes?|tons?|liters?|litres?|miles?|feet|foot|inch(?:es)?|"
+    r"km|cm|mm|nm|μm|um|kg|mg|ml|tb|gb|mb|kb|ghz|mhz|khz|hz|ms|px|ft|lbs?)\b"
 )
 _CUR_ISO_MAP: dict[str, str] = {
     "$": "USD",
@@ -1063,8 +1156,13 @@ _CUR_SUFFIX_RE = re.compile(
     re.IGNORECASE,
 )
 _YEAR_RE = re.compile(r"(?<!\d)((?:19|20)\d{2})(?=年|\b|[^\d])")
+_ARABIC_WITH_MEASURE_RE = re.compile(
+    rf"(?<![A-Za-z0-9.:/第#])([-+−]|负)?(\d+(?:,\d{{3}})*(?:\.\d+)?)\s*([万亿]?)\s*({_MEASURE_UNIT_PAT})",
+    re.IGNORECASE,
+)
 _ARABIC_WITH_UNIT_RE = re.compile(
-    rf"(?<![A-Za-z0-9.:/第#])([-+−]|负)?(\d+(?:,\d{{3}})*(?:\.\d+)?)\s*([万亿]?)\s*({_CN_UNIT_PAT}|(?:{_EN_UNIT_PAT})\b)"
+    rf"(?<![A-Za-z0-9.:/第#])([-+−]|负)?(\d+(?:,\d{{3}})*(?:\.\d+)?)\s*([万亿]?)\s*({_CN_UNIT_PAT}|(?:{_EN_UNIT_PAT})\b)",
+    re.IGNORECASE,
 )
 _ARABIC_BARE_RE = re.compile(
     r"(?<![A-Za-z0-9.:/第#])([-+−]|负)?(\d+(?:,\d{3})*(?:\.\d+)?)\s*([万亿]?)(?![A-Za-z0-9:.%])"
@@ -1421,7 +1519,16 @@ def _extract_typed_facts(text: str, *, is_claim: bool = False) -> list[_TypedFac
         _add("yr", "yr", m.group(1), m.group(0))
     masked = _YEAR_RE.sub(" ", masked)
 
-    # 6. Arabic numbers with recognized unit classes
+    # 6. Physical measurement units (°C, 米, km, kg, ms, GB, ...) before countable units & bare numbers
+    for m in _ARABIC_WITH_MEASURE_RE.finditer(masked):
+        val = _scale_decimal(m.group(2), m.group(3), m.group(1))
+        raw_unit = re.sub(r"\s+", "", m.group(4)).lower()
+        unit_cls = _MEASURE_UNIT_CLASS_MAP.get(raw_unit, "")
+        if val is not None and unit_cls:
+            _add("measure", unit_cls, _fmt_decimal(val), m.group(0))
+    masked = _ARABIC_WITH_MEASURE_RE.sub(" ", masked)
+
+    # 7. Arabic numbers with recognized unit classes
     for m in _ARABIC_WITH_UNIT_RE.finditer(masked):
         val = _scale_decimal(m.group(2), m.group(3), m.group(1))
         unit_cls = _UNIT_CLASS_MAP.get(m.group(4).lower(), "")
@@ -1429,14 +1536,14 @@ def _extract_typed_facts(text: str, *, is_claim: bool = False) -> list[_TypedFac
             _add("count", unit_cls, _fmt_decimal(val), m.group(0))
     masked = _ARABIC_WITH_UNIT_RE.sub(" ", masked)
 
-    # 7. Remaining bare Arabic numbers (not bound to units)
+    # 8. Remaining bare Arabic numbers (not bound to units)
     for m in _ARABIC_BARE_RE.finditer(masked):
         val = _scale_decimal(m.group(2), m.group(3), m.group(1))
         if val is not None:
             _add("bare", "", _fmt_decimal(val), m.group(0))
     masked = _ARABIC_BARE_RE.sub(" ", masked)
 
-    # 8. Chinese counted numerals
+    # 9. Chinese counted numerals
     for m in _CN_COUNTED_RE.finditer(masked):
         tail_slice = masked[m.start() :]
         if _IDIOMATIC_ONE_PREFIX_RE.match(tail_slice):
@@ -1455,15 +1562,30 @@ def _extract_typed_facts(text: str, *, is_claim: bool = False) -> list[_TypedFac
     return facts
 
 
+_GENERIC_COUNTABLE_UNIT_CLASSES: frozenset[str] = frozenset(
+    {"item", "person", "event", "org"}
+)
+
+
 def _fact_matches_in_sentence(
     claim_fact: _TypedFact, ev_facts: Sequence[_TypedFact]
 ) -> bool:
     for ef in ev_facts:
         if claim_fact.kind == ef.kind and claim_fact.unit == ef.unit and claim_fact.value == ef.value:
             return True
-        if claim_fact.kind == "count" and ef.kind == "bare" and claim_fact.value == ef.value:
+        if (
+            claim_fact.kind == "count"
+            and claim_fact.unit in _GENERIC_COUNTABLE_UNIT_CLASSES
+            and ef.kind == "bare"
+            and claim_fact.value == ef.value
+        ):
             return True
-        if claim_fact.kind == "bare" and ef.kind == "count" and claim_fact.value == ef.value:
+        if (
+            claim_fact.kind == "bare"
+            and ef.kind == "count"
+            and ef.unit in _GENERIC_COUNTABLE_UNIT_CLASSES
+            and claim_fact.value == ef.value
+        ):
             return True
     return False
 
@@ -1673,6 +1795,7 @@ def _extract_subject_metric_anchors(text: str) -> set[str]:
     norm = _CUR_SUFFIX_RE.sub(" ", norm)
     norm = _HASH_CODE_RE.sub(" ", norm)
     norm = _YEAR_RE.sub(" ", norm)
+    norm = _ARABIC_WITH_MEASURE_RE.sub(" ", norm)
     norm = _ARABIC_WITH_UNIT_RE.sub(" ", norm)
     norm = _ARABIC_BARE_RE.sub(" ", norm)
     norm = _CN_COUNTED_RE.sub(" ", norm)
@@ -1900,6 +2023,78 @@ def _atomic_fragment_supports_facts(
     return not (claim_support and parent_support and not (claim_support & parent_support))
 
 
+_LEADING_CONNECTOR_STRIP_RE = re.compile(
+    r"^(?:并且|而且|同时|从而|因此|所以|进而|并|且|而|但|不过|另外|此外|以及|\b(?:and|while|but|also)\b)\s*",
+    re.IGNORECASE,
+)
+_COORDINATED_TAIL_SPLIT_RE = re.compile(
+    r"(?:并且|而且|同时|从而|因此|所以|进而|\s+并(?=[\u4e00-\u9fff])|(?<=[°℃%0-9a-zA-Z])并(?=[\u4e00-\u9fff])|\band\s+(?:also\s+)?(?:confirm|prove|show|reduce|cause|approve)|\b(?:confirming|proving)\b)",
+    re.IGNORECASE,
+)
+_CAUSAL_EXTRAPOLATION_CLAIM_RE = re.compile(
+    r"(?:证实|证明|说明|导致|引起|治愈|批准|拨款|预算|死亡率?|疗效|药物|\b(?:proves?|proved|proving|confirms?|confirmed|confirming|causes?|caused|cures?|approved)\b)",
+    re.IGNORECASE,
+)
+
+
+def _extract_coordinated_non_fact_tails(sub_text: str) -> list[str]:
+    clean = _E_REF_TOKEN_RE.sub(
+        " ", _E_REF_BRACKET_GROUP_RE.sub(" ", str(sub_text or ""))
+    ).strip()
+    if not clean:
+        return []
+    parts = [p.strip() for p in _COORDINATED_TAIL_SPLIT_RE.split(clean) if p and p.strip()]
+    if len(parts) <= 1:
+        return []
+    tails: list[str] = []
+    for part in parts[1:]:
+        if not _extract_typed_facts(part, is_claim=True):
+            tails.append(part)
+    return tails
+
+
+def _is_non_fact_subclause_supported(
+    sub_text: str,
+    excerpts: Sequence[str],
+    ev_sentences: Sequence[str],
+) -> bool:
+    cleaned = _E_REF_TOKEN_RE.sub(
+        " ", _E_REF_BRACKET_GROUP_RE.sub(" ", str(sub_text or ""))
+    ).strip()
+    cleaned = _LEADING_CONNECTOR_STRIP_RE.sub("", cleaned).strip()
+    if not cleaned:
+        return True
+    if _LEADING_FRAMING_CLAUSE_RE.search(cleaned) or _CITATION_FRAMING_LEADIN_RE.search(cleaned):
+        return True
+    if len(re.findall(r"[\u4e00-\u9fffA-Za-z]", cleaned)) < 4:
+        return True
+    ok_sub, _, _ = _evaluate_clause_against_cited_evidence(
+        cleaned,
+        excerpts,
+        check_domain_support=True,
+        session_excerpts=None,
+    )
+    if not ok_sub:
+        return False
+    if _CAUSAL_EXTRAPOLATION_CLAIM_RE.search(cleaned):
+        without_verbs = _CAUSAL_EXTRAPOLATION_CLAIM_RE.sub(" ", cleaned)
+        claim_dom = _extract_domain_terms(
+            without_verbs, include_metric_nouns=True, strip_meta=True, strip_glue=True
+        )
+        if len(claim_dom) >= 2:
+            ev_dom_all: set[str] = set()
+            for s in ev_sentences:
+                ev_dom_all.update(
+                    _extract_domain_terms(
+                        s, include_metric_nouns=True, strip_meta=True, strip_glue=True
+                    )
+                )
+            overlap = claim_dom & ev_dom_all
+            if len(overlap) < 2 and (len(overlap) / max(1, len(claim_dom))) < 0.35:
+                return False
+    return True
+
+
 def _evaluate_clause_against_cited_evidence(
     clause: str,
     cited_excerpts: Sequence[str],
@@ -2009,6 +2204,17 @@ def _evaluate_clause_against_cited_evidence(
         if matched_atomic_sents:
             if not check_domain_support:
                 return True, None, "HEURISTIC_ONLY"
+            comma_non_fact_parts = [
+                part.strip()
+                for part in re.split(r"[，,；;、\n]+", clean_clause_probe)
+                if part.strip() and not _extract_typed_facts(part, is_claim=True)
+            ]
+            for nf_part in comma_non_fact_parts:
+                if not _is_non_fact_subclause_supported(nf_part, excerpts, ev_sentences):
+                    return False, "UNSUPPORTED_CLAIM_UNVERIFIED", "REJECTED"
+            for tail_part in _extract_coordinated_non_fact_tails(clean_clause_probe):
+                if not _is_non_fact_subclause_supported(tail_part, excerpts, ev_sentences):
+                    return False, "UNSUPPORTED_CLAIM_UNVERIFIED", "REJECTED"
             is_exact = same_script_excerpts and any(
                 _exact_sentence_contains_claim(clause, s) for s in matched_atomic_sents
             )
@@ -2021,14 +2227,18 @@ def _evaluate_clause_against_cited_evidence(
                 if part.strip()
             ]
             sub_fact_groups: list[tuple[str, list[_TypedFact]]] = []
+            non_fact_parts: list[str] = []
             for part in sub_parts:
                 part_facts = _extract_typed_facts(part, is_claim=True)
                 if part_facts:
                     sub_fact_groups.append((part, part_facts))
+                else:
+                    non_fact_parts.append(part)
             if len(sub_fact_groups) >= 2:
                 covered_facts: list[_TypedFact] = []
                 all_sub_supported = True
                 all_sub_exact = True
+                extra_unsupported = False
                 for sub_text, sub_facts in sub_fact_groups:
                     sub_trend = _extract_trend_direction(sub_text)
                     sub_neg = _has_explicit_negation(sub_text)
@@ -2060,11 +2270,31 @@ def _evaluate_clause_against_cited_evidence(
                     if not sub_matches:
                         all_sub_supported = False
                         break
+                    if check_domain_support:
+                        for tail_part in _extract_coordinated_non_fact_tails(sub_text):
+                            if not _is_non_fact_subclause_supported(
+                                tail_part, excerpts, ev_sentences
+                            ):
+                                all_sub_supported = False
+                                extra_unsupported = True
+                                break
+                        if not all_sub_supported:
+                            break
                     if not any(
                         _exact_sentence_contains_claim(sub_text, m) for m in sub_matches
                     ):
                         all_sub_exact = False
                     covered_facts.extend(sub_facts)
+                if all_sub_supported and check_domain_support:
+                    for nf_part in non_fact_parts:
+                        if not _is_non_fact_subclause_supported(
+                            nf_part, excerpts, ev_sentences
+                        ):
+                            all_sub_supported = False
+                            extra_unsupported = True
+                            break
+                if extra_unsupported:
+                    return False, "UNSUPPORTED_CLAIM_UNVERIFIED", "REJECTED"
                 if (
                     all_sub_supported
                     and covered_facts
@@ -8232,12 +8462,22 @@ class WorkspaceIntelligenceHub:
         expanded_tokens: set[str],
         fts_cue_scores: Mapping[int, float],
         channel_name: str,
+        question: str = "",
+        max_candidates: int = 3,
     ) -> list[dict[str, Any]]:
         if not segments:
             return []
         segments_by_id = {seg.evidence_id: seg for seg in segments}
         scored_items: list[tuple[float, int, dict[str, Any]]] = []
         seen_ev_ids: set[str] = set()
+        numeric_intent = bool(
+            re.search(
+                r"(?:温差|相差|差值|多少|几|数据|读数|数值|温度|对比|比较|统计|比例|金额|%|°C|℃|"
+                r"how\s+many|how\s+much|difference|compare|temperature|celsius)",
+                question,
+                re.IGNORECASE,
+            )
+        )
 
         def _make_candidate(seg: _TextEvidenceSegment, *, point_zh: str) -> dict[str, Any]:
             raw_text = str(seg.text or "")
@@ -8317,14 +8557,20 @@ class WorkspaceIntelligenceHub:
         for idx, seg in enumerate(segments):
             overlap = len(expanded_tokens & self._tokenize_query(seg.text))
             fts_hit = float(fts_cue_scores.get(idx, 0.0))
-            total = fts_hit * 2.5 + overlap * 2.5
+            fact_bonus = (
+                2.0
+                if (numeric_intent and _extract_typed_facts(seg.text, is_claim=False))
+                else 0.0
+            )
+            total = fts_hit * 2.5 + overlap * 2.5 + fact_bonus
             if total > 0:
                 seg_hits.append((total, idx, seg))
         seg_hits.sort(key=lambda item: (-item[0], item[1]))
 
         picked_extra = 0
+        extra_cap = max(2, max_candidates)
         for hit_score, _, seg in seg_hits:
-            if picked_extra >= 2:
+            if picked_extra >= extra_cap:
                 break
             if seg.evidence_id in seen_ev_ids:
                 continue
@@ -8339,7 +8585,7 @@ class WorkspaceIntelligenceHub:
             )
 
         if not scored_items:
-            for seg in segments[:2]:
+            for seg in segments[:max(2, min(max_candidates, len(segments)))]:
                 scored_items.append(
                     (
                         0.1,
@@ -8349,7 +8595,7 @@ class WorkspaceIntelligenceHub:
                 )
 
         scored_items.sort(key=lambda item: (-item[0], item[1]))
-        return [item[2] for item in scored_items[:3]]
+        return [item[2] for item in scored_items[:max(3, max_candidates)]]
 
     @staticmethod
     def _video_channel_key_and_label(video: Any) -> tuple[str, str]:
@@ -8739,6 +8985,7 @@ class WorkspaceIntelligenceHub:
         max_selected = max(8, len(explicit_ids)) if explicit_set is not None else 8
         selected_videos = scored_videos[:max_selected]
 
+        max_per_text_source = 6 if len(selected_videos) <= 4 else 3
         covered_sources: list[dict[str, object]] = []
         now = self._now()
         per_video_candidates: list[list[dict[str, Any]]] = []
@@ -8770,6 +9017,8 @@ class WorkspaceIntelligenceHub:
                     expanded_tokens=expanded_tokens,
                     fts_cue_scores=fts_cue_scores.get(video.video_id, {}),
                     channel_name=ch_label,
+                    question=question,
+                    max_candidates=max_per_text_source,
                 )
             for c in raw_cands:
                 c["channel_name"] = ch_label
@@ -8777,8 +9026,9 @@ class WorkspaceIntelligenceHub:
 
         # Interleave Round 1 (the #1 best match per video) before Round 2+ so [E1..E8]
         # span multiple sources while preserving the #1 ranked source's sharpest match at [E1].
+        max_rounds = max((len(c) for c in per_video_candidates), default=0)
         ordered_raw_candidates: list[dict[str, Any]] = []
-        for round_idx in range(3):
+        for round_idx in range(max_rounds):
             for v_cands in per_video_candidates:
                 if round_idx < len(v_cands):
                     ordered_raw_candidates.append(v_cands[round_idx])
@@ -13043,41 +13293,42 @@ class WorkspaceIntelligenceHub:
             qa_links.append(f"- {pin_prefix}[[{q_stem}]] — {q_item['question']}")
 
         personal_note_links: list[str] = []
-        for vid, p_note in normalized_notes.items():
-            if vid in covered_note_vids:
-                continue
-            v_obj = videos_by_id.get(vid)
-            v_title = (v_obj.title if v_obj is not None else None) or vid
-            v_channel = (
-                (v_obj.channel_name or v_obj.provider)
-                if v_obj is not None
-                else "Local"
-            )
-            raw_tags = p_note.get("tags")
-            tags_yaml = (
-                "\n".join(f"  - {_yaml_quoted(str(t))}" for t in raw_tags)
-                if isinstance(raw_tags, list) and raw_tags
-                else "  - youtube-intel/personal-note"
-            )
-            standalone_md = "\n".join(
-                [
-                    "---",
-                    f"title: {_yaml_quoted(v_title)}",
-                    f"video_id: {_yaml_quoted(vid)}",
-                    f"source: {_yaml_quoted(v_channel)}",
-                    "tags:",
-                    tags_yaml,
-                    "---",
-                    "",
-                    f"# {v_title}",
-                    "",
-                    self._render_personal_note_block(p_note),
-                ]
-            ).rstrip() + "\n"
-            p_path, p_stem = _alloc("05-个人批注与待办", v_title, vid)
-            files_to_write.append((p_path, standalone_md))
-            personal_notes_count += 1
-            personal_note_links.append(f"- [[{p_stem}]] (`{v_channel}`)")
+        if clean_scope == "all":
+            for vid, p_note in normalized_notes.items():
+                if vid in covered_note_vids or vid in briefs_map:
+                    continue
+                v_obj = videos_by_id.get(vid)
+                v_title = (v_obj.title if v_obj is not None else None) or vid
+                v_channel = (
+                    (v_obj.channel_name or v_obj.provider)
+                    if v_obj is not None
+                    else "Local"
+                )
+                raw_tags = p_note.get("tags")
+                tags_yaml = (
+                    "\n".join(f"  - {_yaml_quoted(str(t))}" for t in raw_tags)
+                    if isinstance(raw_tags, list) and raw_tags
+                    else "  - youtube-intel/personal-note"
+                )
+                standalone_md = "\n".join(
+                    [
+                        "---",
+                        f"title: {_yaml_quoted(v_title)}",
+                        f"video_id: {_yaml_quoted(vid)}",
+                        f"source: {_yaml_quoted(v_channel)}",
+                        "tags:",
+                        tags_yaml,
+                        "---",
+                        "",
+                        f"# {v_title}",
+                        "",
+                        self._render_personal_note_block(p_note),
+                    ]
+                ).rstrip() + "\n"
+                p_path, p_stem = _alloc("05-个人批注与待办", v_title, vid)
+                files_to_write.append((p_path, standalone_md))
+                personal_notes_count += 1
+                personal_note_links.append(f"- [[{p_stem}]] (`{v_channel}`)")
 
         scope_label_map = {
             "must_watch": "必看精选干货",

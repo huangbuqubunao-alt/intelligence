@@ -526,3 +526,256 @@ def test_p2_05_blank_and_portrait_frames_filtered_out(
     assert out_frames[0]["frame_kind"] == "SPEAKER"
     assert out_frames[0]["has_visual_info"] is False
     assert out_frames[0]["transcript_fusion_zh"] == ""
+
+
+def test_r2_p1_01_limited_obsidian_scope_excludes_out_of_scope_private_notes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def _distill_by_prompt(*, system_prompt: str, user_prompt: str, **_kw: object) -> tuple[dict[str, object], str, str]:
+        del system_prompt
+        is_must = "必看素材" in user_prompt
+        return (
+            {
+                "headline_zh": "必看主题笔记" if is_must else "普通素材笔记",
+                "summary_zh": "核心摘要。",
+                "score": 8.6 if is_must else 6.0,
+                "score_reason_zh": "评分理由",
+                "recommendation_tier": "MUST_WATCH" if is_must else "SKIP",
+                "content_bucket": "DEEP_DIVE",
+                "topics_zh": ["测温研究"],
+                "topic_cluster_zh": "测温研究",
+                "core_points": [
+                    {
+                        "text_zh": "核心观点",
+                        "section_index": 0,
+                        "evidence_quote": "核心证据",
+                    }
+                ],
+                "product_opportunities_zh": [],
+                "business_opportunities_zh": [],
+                "filtered_noise_zh": [],
+            },
+            "ollama",
+            "qwen3.5:9b",
+        )
+
+    env = _build_env(tmp_path, monkeypatch, completer=_StubCompleter(_distill_by_prompt))
+    repo = env["repo"]
+    hub = env["hub"]
+    provider = LocalContentProvider(repo, env["data_root"], now=lambda: NOW)
+
+    must_bytes = "必看素材 核心证据。".encode("utf-8")
+    skip_bytes = "非必看已提炼素材 核心证据。".encode("utf-8")
+    undistilled_bytes = "未提炼隐私草稿 仅供内部观察。".encode("utf-8")
+    must_res = provider.import_stream("must.md", io.BytesIO(must_bytes), len(must_bytes))
+    skip_res = provider.import_stream("skip.md", io.BytesIO(skip_bytes), len(skip_bytes))
+    undist_res = provider.import_stream("undistilled.md", io.BytesIO(undistilled_bytes), len(undistilled_bytes))
+    hub.distill_video(must_res.content_id)
+    hub.distill_video(skip_res.content_id)
+
+    ts = format_utc_datetime(NOW)
+    personal_notes = {
+        must_res.content_id: {
+            "text": "必看笔记内部批注\n- [ ] FOLLOWUP-MUST",
+            "tags": ["必看标签"],
+            "updatedAt": ts,
+        },
+        skip_res.content_id: {
+            "text": "OUT_OF_SCOPE_SKIP_SECRET\n- [ ] SECRET_SKIP_TODO",
+            "tags": ["保密"],
+            "updatedAt": ts,
+        },
+        undist_res.content_id: {
+            "text": "OUT_OF_SCOPE_UNDISTILLED_SECRET\n- [ ] SECRET_UNDIST_TODO",
+            "tags": ["私密"],
+            "updatedAt": ts,
+        },
+    }
+
+    for restricted_scope in ("must_watch", "starred"):
+        _, zip_bytes, counts, index_md = hub.build_obsidian_vault_zip(
+            scope=restricted_scope,
+            personal_notes=personal_notes,
+        )
+        assert "05-个人批注与待办" not in index_md
+        with zipfile.ZipFile(io.BytesIO(zip_bytes), "r") as zf:
+            names = zf.namelist()
+            assert not any(n.startswith("05-个人批注与待办/") for n in names)
+            joined = "\n".join(
+                zf.read(n).decode("utf-8", errors="replace")
+                for n in names
+                if n.endswith(".md")
+            )
+            assert "OUT_OF_SCOPE_SKIP_SECRET" not in joined
+            assert "OUT_OF_SCOPE_UNDISTILLED_SECRET" not in joined
+            assert "SECRET_SKIP_TODO" not in joined
+            assert "SECRET_UNDIST_TODO" not in joined
+            if restricted_scope == "must_watch":
+                assert counts["personal_notes"] == 1
+                assert "FOLLOWUP-MUST" in joined
+            else:
+                assert counts["personal_notes"] == 0
+                assert "FOLLOWUP-MUST" not in joined
+
+    # Full scope includes undistilled standalone note, without duplicating distilled skip_res in 05/
+    _, all_zip_bytes, all_counts, _ = hub.build_obsidian_vault_zip(
+        scope="all",
+        personal_notes=personal_notes,
+    )
+    with zipfile.ZipFile(io.BytesIO(all_zip_bytes), "r") as zf_all:
+        standalone = [n for n in zf_all.namelist() if n.startswith("05-个人批注与待办/")]
+        assert len(standalone) == 1
+        assert "OUT_OF_SCOPE_UNDISTILLED_SECRET" in zf_all.read(standalone[0]).decode("utf-8")
+        assert all_counts["personal_notes"] == 3
+
+
+def test_r2_p1_02_verifier_rejects_wrong_units_and_ungrounded_extrapolations(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from youtube_intel.workspace_intelligence_hub import (
+        _evaluate_clause_against_cited_evidence,
+    )
+
+    excerpts = [
+        "上午十点树荫 24°C，日照 32°C，两者相差 8°C。",
+        "午间一点树荫 26°C，日照 35°C，两者相差 9°C。目前仅有表面读数对比，不能因此推断因果关系。",
+    ]
+
+    ok_bad_unit, err_bad_unit, _ = _evaluate_clause_against_cited_evidence(
+        "上午温差为 8 米，午间温差为 9°C [E1][E2]",
+        excerpts,
+    )
+    assert ok_bad_unit is False
+    assert err_bad_unit == "CITATION_FACT_CONFLICT"
+
+    ok_bare_unit, _, _ = _evaluate_clause_against_cited_evidence(
+        "上午温差为 8 [E1]",
+        [excerpts[0]],
+    )
+    assert ok_bare_unit is False
+
+    ok_comma_extra, err_comma_extra, _ = _evaluate_clause_against_cited_evidence(
+        "上午温差为 8°C，午间温差为 9°C，并证实药物能降低死亡率 [E1][E2]",
+        excerpts,
+    )
+    assert ok_comma_extra is False
+    assert err_comma_extra == "UNSUPPORTED_CLAIM_UNVERIFIED"
+
+    ok_inline_extra, err_inline_extra, _ = _evaluate_clause_against_cited_evidence(
+        "上午温差为 8°C 并证实药物能降低死亡率 [E1]",
+        [excerpts[0]],
+    )
+    assert ok_inline_extra is False
+    assert err_inline_extra == "UNSUPPORTED_CLAIM_UNVERIFIED"
+
+    ok_valid, _, _ = _evaluate_clause_against_cited_evidence(
+        "上午温差为 8°C，午间温差为 9°C，同时不能据此推断因果关系 [E1][E2]",
+        excerpts,
+    )
+    assert ok_valid is True
+
+    # End-to-end session verification: prunes "8 米" clause and rejects ungrounded drug extrapolation
+    def _bad_unit_then_extra_stub(*, system_prompt: str, user_prompt: str, **_kw: object) -> tuple[dict[str, object], str, str]:
+        del system_prompt, user_prompt
+        return (
+            {
+                "answerable": True,
+                "answer_zh": (
+                    "上午温差为 8 米，午间温差为 9°C [E1][E2]。"
+                    "上午温差为 8°C 并证实药物能降低死亡率 [E1]。"
+                ),
+                "key_takeaways_zh": [],
+                "action_items_zh": [],
+                "citations": [
+                    {"ref": "E1", "note_zh": "上午 8°C"},
+                    {"ref": "E2", "note_zh": "午间 9°C"},
+                ],
+            },
+            "ollama",
+            "qwen3.5:9b",
+        )
+
+    env = _build_env(tmp_path, monkeypatch, completer=_StubCompleter(_bad_unit_then_extra_stub))
+    provider = LocalContentProvider(env["repo"], env["data_root"], now=lambda: NOW)
+    b1 = excerpts[0].encode("utf-8")
+    b2 = excerpts[1].encode("utf-8")
+    r1 = provider.import_stream("m1.txt", io.BytesIO(b1), len(b1))
+    r2 = provider.import_stream("m2.txt", io.BytesIO(b2), len(b2))
+    session = env["hub"].ask_research_question(
+        {
+            "question": "上午和午间温差是多少？",
+            "video_ids": [r1.content_id, r2.content_id],
+        }
+    )["session"]
+    assert "8 米" not in str(session["answer_zh"])
+    assert "降低死亡率" not in str(session["answer_zh"])
+
+
+def test_r2_p1_03_multi_paragraph_numeric_retrieval_includes_noon_readings(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    captured_prompts: list[str] = []
+
+    def _capture_qa(*, system_prompt: str, user_prompt: str, **_kw: object) -> tuple[dict[str, object], str, str]:
+        del system_prompt
+        captured_prompts.append(user_prompt)
+        import re as _re
+
+        e_morning = "E1"
+        e_noon = "E2"
+        e_causal = "E3"
+        for line in user_prompt.splitlines():
+            m = _re.match(r"^\[(E\d+)\]\s+", line)
+            if not m:
+                continue
+            ref_id = m.group(1)
+            if "8°C" in line:
+                e_morning = ref_id
+            elif "9°C" in line:
+                e_noon = ref_id
+            elif "因果关系" in line:
+                e_causal = ref_id
+        return (
+            {
+                "answerable": True,
+                "answer_zh": (
+                    f"上午温差为 8°C [{e_morning}]，午间温差为 9°C [{e_noon}]。"
+                    f"仅凭读数不能推断因果关系 [{e_causal}]。"
+                ),
+                "key_takeaways_zh": [f"上午相差 8°C [{e_morning}]，午间相差 9°C [{e_noon}]"],
+                "action_items_zh": [f"控制环境变量后再做复测 [{e_causal}]"],
+                "citations": [
+                    {"ref": e_morning, "note_zh": "上午测温相差 8°C"},
+                    {"ref": e_noon, "note_zh": "午间测温相差 9°C"},
+                    {"ref": e_causal, "note_zh": "不能推断因果关系"},
+                ],
+            },
+            "ollama",
+            "qwen3.5:9b",
+        )
+
+    env = _build_env(tmp_path, monkeypatch, completer=_StubCompleter(_capture_qa))
+    provider = LocalContentProvider(env["repo"], env["data_root"], now=lambda: NOW)
+    doc1 = "环境微气候记录一\n\n上午十点树荫 24°C，日照 32°C，两者相差 8°C。\n\n测温设备置于离地 1 米处。".encode("utf-8")
+    doc2 = (
+        "温度记录-复测备忘\n\n"
+        "午间一点树荫 26°C，日照 35°C，两者相差 9°C。\n\n"
+        "对比说明：上午与午间数据均为单次表面测温，只能说明环境照射差异，不能因此推断因果关系，也不能外推到材料之外的结论。"
+    ).encode("utf-8")
+    provider.import_stream("温度记录-原始笔记.txt", io.BytesIO(doc1), len(doc1))
+    provider.import_stream("温度记录-复测备忘.txt", io.BytesIO(doc2), len(doc2))
+
+    session = env["hub"].ask_research_question(
+        {"question": "上午和午间的温差分别是多少？能据此推断因果关系吗？"}
+    )["session"]
+    assert captured_prompts
+    prompt_body = captured_prompts[0]
+    assert "8°C" in prompt_body
+    assert "9°C" in prompt_body
+    assert "不能因此推断因果关系" in prompt_body
+    assert session["scope"]["refused"] is False
+    assert "8°C" in str(session["answer_zh"])
+    assert "9°C" in str(session["answer_zh"])
