@@ -49,7 +49,15 @@ from http import HTTPStatus
 from pathlib import Path, PureWindowsPath
 from types import SimpleNamespace
 from typing import Any, Protocol, cast
-from urllib.parse import parse_qsl, quote, urlencode, urljoin, urlparse, urlsplit, urlunsplit
+from urllib.parse import (
+    parse_qsl,
+    quote,
+    urlencode,
+    urljoin,
+    urlparse,
+    urlsplit,
+    urlunsplit,
+)
 
 from youtube_intel.brief import WeeklyBriefError, WeeklyBriefService
 from youtube_intel.config import _validate_loopback_http_base_url

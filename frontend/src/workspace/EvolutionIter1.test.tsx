@@ -140,15 +140,18 @@ test("WorkspaceAiResearchPanel shows 1-click all-sources recovery CTA on scoped 
   fireEvent.click(screen.getByRole("button", { name: "AI 提问" }));
 
   const expandBtn = await screen.findByRole("button", { name: "扩大到全部来源重新提问" });
-  expect(askPayloads[0]).toEqual({
+  expect(askPayloads[0]).toMatchObject({
     question: "本地优先 AI 工具如何兼顾零边际成本和可信引用？",
     channel_key: "Atlas Agent Lab (Demo)",
   });
+  expect(askPayloads[0].client_request_id).toMatch(/^qa-/);
 
   fireEvent.click(expandBtn);
   await waitFor(() => expect(askPayloads.length).toBe(2));
-  expect(askPayloads[1]).toEqual({
+  expect(askPayloads[1]).toMatchObject({
     question: "本地优先 AI 工具如何兼顾零边际成本和可信引用？",
   });
+  expect(askPayloads[1].channel_key).toBeUndefined();
+  expect(askPayloads[1].client_request_id).toMatch(/^qa-/);
   expect(await screen.findByText(/通过本机免费 Ollama 实现零边际成本冷启动/)).toBeTruthy();
 });
