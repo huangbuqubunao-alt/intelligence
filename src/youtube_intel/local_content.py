@@ -146,7 +146,37 @@ def decode_text(payload: bytes) -> str:
     return text
 
 
-def probe_media(path: Path, extension: str) -> float:
+@dataclass(frozen=True, slots=True)
+class _MediaProbeInfo:
+    duration: float
+    subtitle_stream: tuple[int, str] | None = None
+
+
+def _select_text_subtitle_stream(
+    streams: object, *, require_subtitle_type: bool = True
+) -> tuple[int, str] | None:
+    if not isinstance(streams, list):
+        return None
+    for stream in streams:
+        if not isinstance(stream, dict):
+            continue
+        if require_subtitle_type and stream.get("codec_type") != "subtitle":
+            continue
+        codec = str(stream.get("codec_name") or "").strip().lower()
+        index = stream.get("index")
+        if codec in _TEXT_SUBTITLE_CODECS and type(index) is int and index >= 0:
+            tags = stream.get("tags")
+            raw_lang = (
+                str(tags.get("language") or "").strip()
+                if isinstance(tags, dict)
+                else ""
+            )
+            language = raw_lang[:64] if raw_lang and len(raw_lang) <= 64 else "und"
+            return index, language
+    return None
+
+
+def _probe_media_info(path: Path, extension: str) -> _MediaProbeInfo:
     """Bounded OS adapter; no URL, shell, credentials or remote protocols."""
     from youtube_intel.offline_transcription import media_tool
     executable = media_tool("ffprobe")
@@ -175,7 +205,7 @@ def probe_media(path: Path, extension: str) -> float:
                         else ["-enable_drefs", "0", "-use_absolute_path", "0"]
                     ),
                     "-show_entries",
-                    "stream=codec_type:format=duration,format_name",
+                    "stream=index,codec_name,codec_type:stream_tags=language:format=duration,format_name",
                     "-of",
                     "json",
                     "-f",
@@ -209,11 +239,21 @@ def probe_media(path: Path, extension: str) -> float:
             raise ValueError("invalid media duration")
         if duration > MAX_LOCAL_MEDIA_DURATION_SECONDS:
             raise LocalImportError("LOCAL_MEDIA_TOO_LONG")
-        return duration
+        subtitle_stream = (
+            _select_text_subtitle_stream(result.get("streams"))
+            if FORMATS[extension] == "VIDEO"
+            else None
+        )
+        return _MediaProbeInfo(duration=duration, subtitle_stream=subtitle_stream)
     except LocalImportError:
         raise
     except (subprocess.SubprocessError, OSError, ValueError, KeyError, TypeError):
         raise LocalImportError("LOCAL_INVALID_MEDIA") from None
+
+
+def probe_media(path: Path, extension: str) -> float:
+    """Bounded OS adapter; no URL, shell, credentials or remote protocols."""
+    return _probe_media_info(path, extension).duration
 
 
 _TEXT_SUBTITLE_CODECS = frozenset(
@@ -244,71 +284,69 @@ def _parse_vtt_timestamp_ms(value: str) -> int:
 
 
 def extract_embedded_subtitles(
-    path: Path, extension: str, duration: float
+    path: Path,
+    extension: str,
+    duration: float,
+    *,
+    subtitle_stream: tuple[int, str] | None = None,
+    probe_if_missing: bool = True,
 ) -> MediaTranscript | None:
     """Extract text-based embedded subtitles (e.g. mov_text/srt) from local video via ffmpeg."""
     if FORMATS.get(extension) != "VIDEO" or not math.isfinite(duration) or duration <= 0:
         return None
+    if subtitle_stream is None and not probe_if_missing:
+        return None
     from youtube_intel.offline_transcription import media_tool, run_bounded
 
-    ffprobe = media_tool("ffprobe")
     ffmpeg = media_tool("ffmpeg")
-    if ffprobe is None or ffmpeg is None:
+    if ffmpeg is None:
         return None
     try:
-        with open_managed(path.parent, path.name, maximum=MAX_MEDIA_BYTES) as source:
-            probe_raw = run_bounded(
-                [
-                    ffprobe,
-                    "-v",
-                    "error",
-                    "-protocol_whitelist",
-                    "file,pipe",
-                    "-max_alloc",
-                    "16777216",
-                    "-analyzeduration",
-                    "3000000",
-                    "-probesize",
-                    "5000000",
-                    "-enable_drefs",
-                    "0",
-                    "-use_absolute_path",
-                    "0",
-                    "-select_streams",
-                    "s",
-                    "-show_entries",
-                    "stream=index,codec_name,codec_type:stream_tags=language",
-                    "-of",
-                    "json",
-                    "-f",
-                    "mov",
-                    f"/dev/fd/{source.fileno()}",
-                ],
-                timeout=20,
-                maximum=65536,
-                pass_fds=(source.fileno(),),
+        if subtitle_stream is not None:
+            stream_index, language = subtitle_stream
+        else:
+            ffprobe = media_tool("ffprobe")
+            if ffprobe is None:
+                return None
+            with open_managed(path.parent, path.name, maximum=MAX_MEDIA_BYTES) as source:
+                probe_raw = run_bounded(
+                    [
+                        ffprobe,
+                        "-v",
+                        "error",
+                        "-protocol_whitelist",
+                        "file,pipe",
+                        "-max_alloc",
+                        "16777216",
+                        "-analyzeduration",
+                        "3000000",
+                        "-probesize",
+                        "5000000",
+                        "-enable_drefs",
+                        "0",
+                        "-use_absolute_path",
+                        "0",
+                        "-select_streams",
+                        "s",
+                        "-show_entries",
+                        "stream=index,codec_name,codec_type:stream_tags=language",
+                        "-of",
+                        "json",
+                        "-f",
+                        "mov",
+                        f"/dev/fd/{source.fileno()}",
+                    ],
+                    timeout=20,
+                    maximum=65536,
+                    pass_fds=(source.fileno(),),
+                )
+            probe_payload = json.loads(probe_raw)
+            selected = _select_text_subtitle_stream(
+                probe_payload.get("streams"), require_subtitle_type=False
             )
-        probe_payload = json.loads(probe_raw)
-        selected_stream: dict[str, object] | None = None
-        for stream in probe_payload.get("streams") or []:
-            if not isinstance(stream, dict):
-                continue
-            codec = str(stream.get("codec_name") or "").strip().lower()
-            index = stream.get("index")
-            if codec in _TEXT_SUBTITLE_CODECS and type(index) is int and index >= 0:
-                selected_stream = stream
-                break
-        if selected_stream is None:
-            return None
-        raw_index = selected_stream.get("index")
-        if not isinstance(raw_index, int):
-            return None
-        stream_index = raw_index
-        tags = selected_stream.get("tags")
-        raw_lang = (
-            str(tags.get("language") or "").strip() if isinstance(tags, dict) else ""
-        )
-        language = raw_lang[:64] if raw_lang and len(raw_lang) <= 64 else "und"
+            if selected is None:
+                return None
+            stream_index, language = selected
 
         with open_managed(path.parent, path.name, maximum=MAX_MEDIA_BYTES) as source:
             vtt_bytes = run_bounded(
@@ -683,7 +721,8 @@ class LocalContentProvider(SourceContentPublisher):
         # Validate media before library admission. Orphan staging bytes have no authority.
         staged_relative = f"transcripts/local/{content_id}/source{extension}"
         self._check_backup_capacity(0 if existing is not None else staged.size)
-        duration = probe_media(staged.path, extension) if kind != "TEXT" else None
+        probe_info = _probe_media_info(staged.path, extension) if kind != "TEXT" else None
+        duration = None if probe_info is None else probe_info.duration
         if cancelled and cancelled():
             raise LocalImportError("LOCAL_IMPORT_CANCELLED")
         published = staged.publish(self.data_root, staged_relative)
@@ -753,6 +792,8 @@ class LocalContentProvider(SourceContentPublisher):
                     self.data_root / staged_relative,
                     extension,
                     duration,
+                    subtitle_stream=None if probe_info is None else probe_info.subtitle_stream,
+                    probe_if_missing=False,
                 )
                 if embedded is not None:
                     text = "\n".join(c.text for c in embedded.cues)

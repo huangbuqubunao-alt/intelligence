@@ -2,7 +2,7 @@ import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/re
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { readPersonalNote, savePersonalNote } from "./personalNotes";
 import { ReaderPersonalNoteCard } from "./ReaderPersonalNoteCard";
-import { UiLanguageProvider } from "./uiLanguage";
+import { UiLanguageProvider, savedLanguage, useUiLanguage } from "./uiLanguage";
 import {
   exportObsidianVaultBundle,
   WhisperQuickDownloadPanel,
@@ -572,5 +572,41 @@ describe("UX Audit Remediation (2026-11-30 Chrome User Trial)", () => {
     expect(await screen.findByText("已取消本次关键画面分析。")).toBeTruthy();
     expect(visReqId).toMatch(/^vis-/);
     expect(cancelCalls.some((u) => u.includes(visReqId))).toBe(true);
+  });
+
+  it("Default UI language is English when localStorage has no saved preference, while respecting explicit zh-CN", () => {
+    localStorage.clear();
+    expect(savedLanguage()).toBe("en");
+
+    function LanguageProbe() {
+      const { language, t } = useUiLanguage();
+      return (
+        <div>
+          <span data-testid="lang-code">{language}</span>
+          <span>{t("Continue")}</span>
+        </div>
+      );
+    }
+
+    render(
+      <UiLanguageProvider>
+        <LanguageProbe />
+      </UiLanguageProvider>,
+    );
+    expect(screen.getByTestId("lang-code").textContent).toBe("en");
+    expect(document.documentElement.lang).toBe("en");
+    expect(screen.getByText("Continue")).toBeTruthy();
+
+    cleanup();
+    localStorage.setItem("yia.ui-language", "zh-CN");
+    expect(savedLanguage()).toBe("zh-CN");
+    render(
+      <UiLanguageProvider>
+        <LanguageProbe />
+      </UiLanguageProvider>,
+    );
+    expect(screen.getByTestId("lang-code").textContent).toBe("zh-CN");
+    expect(document.documentElement.lang).toBe("zh-CN");
+    expect(screen.getByText("继续")).toBeTruthy();
   });
 });

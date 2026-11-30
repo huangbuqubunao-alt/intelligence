@@ -1,10 +1,10 @@
 # Example settings — placeholders only. Never put real API keys or real vault paths.
 general:
   timezone: Asia/Shanghai
-  output_language: zh-CN
+  output_language: en
   transcript_languages:
-    - zh
     - en
+    - zh
 
 execution:
   worker_concurrency: 1
