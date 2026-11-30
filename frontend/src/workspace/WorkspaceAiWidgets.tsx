@@ -2854,7 +2854,10 @@ function fireAndForgetRequestCancel(requestId: string | null | undefined) {
   try {
     void fetch(`/api/v1/workspace-ai/requests/${encodeURIComponent(clean)}/cancel`, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: {
+        "Content-Type": "application/json",
+        "X-YIA-Request": "local-ui",
+      },
       body: "{}",
       keepalive: true,
     }).catch(() => {});

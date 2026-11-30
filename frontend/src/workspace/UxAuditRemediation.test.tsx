@@ -345,7 +345,7 @@ describe("UX Audit Remediation (2026-11-30 Chrome User Trial)", () => {
   });
 
   it("P2-04 & R2 P1-05: shows Cancel button while asking across sources, aborts request, and notifies server cancellation", async () => {
-    const cancelCalls: string[] = [];
+    const cancelCalls: Array<{ url: string; headers?: HeadersInit }> = [];
     let sentClientRequestId = "";
     vi.stubGlobal(
       "fetch",
@@ -380,7 +380,7 @@ describe("UX Audit Remediation (2026-11-30 Chrome User Trial)", () => {
           });
         }
         if (input.includes("/workspace-ai/requests/") && input.endsWith("/cancel")) {
-          cancelCalls.push(input);
+          cancelCalls.push({ url: input, headers: init?.headers });
           return okJson({ cancelled: true });
         }
         return okJson({});
@@ -402,7 +402,9 @@ describe("UX Audit Remediation (2026-11-30 Chrome User Trial)", () => {
     fireEvent.click(cancelBtn);
     expect(await screen.findByText("已取消本次跨来源提问。")).toBeTruthy();
     expect(sentClientRequestId).toMatch(/^qa-/);
-    expect(cancelCalls.some((u) => u.includes(sentClientRequestId))).toBe(true);
+    const matched = cancelCalls.find((c) => c.url.includes(sentClientRequestId));
+    expect(matched).toBeTruthy();
+    expect((matched?.headers as Record<string, string>)?.["X-YIA-Request"]).toBe("local-ui");
   });
 
   it("R2 P1-04 & P2-04b: WhisperQuickDownloadPanel syncs live progress on mount and reports missing runtime honestly", async () => {
