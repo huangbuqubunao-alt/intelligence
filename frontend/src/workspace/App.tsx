@@ -13298,11 +13298,7 @@ function Settings({
               ? "正在进行新手引导（模型配置后不会丢失进度）"
               : "Onboarding paused here so you can finish setup"}
           </span>
-          <a
-            className="button button-primary button-small"
-            href="#Home"
-            onClick={() => setOnboardingReturnStep(2)}
-          >
+          <a className="button button-primary button-small" href="#Home">
             {zhBanner ? "返回新手引导继续第 3 步 ›" : "Return to Onboarding ›"}
           </a>
         </div>

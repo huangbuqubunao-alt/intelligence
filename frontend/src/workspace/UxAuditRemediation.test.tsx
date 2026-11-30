@@ -280,7 +280,7 @@ describe("UX Audit Remediation (2026-11-30 Chrome User Trial)", () => {
     );
     expect(screen.getByText(/当前为浏览器工作区模式/)).toBeTruthy();
     expect(screen.queryByText(/file contents are not uploaded through the browser/i)).toBeNull();
-    expect(screen.queryByRole("alert")).toBeNull();
+    expect(screen.queryByText(/请使用当前启动器重新打开/)).toBeNull();
   });
 
   it("P2-04: shows Cancel button while asking across sources and aborts request cleanly", async () => {

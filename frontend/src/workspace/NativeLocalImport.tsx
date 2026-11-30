@@ -115,11 +115,14 @@ export function NativeLocalImport({ available, onClose, onSaved, onImported, onY
                 : "Use browser local upload (.md / .txt / media)"}
             </button>
           </div>
-        ) : (
-          <p role="alert" className="form-notice-muted">
-            {t("Native file selection is unavailable. Reopen Intelligence using its current launcher.")}
-          </p>
-        )}
+        ) : null}
+        <p role="alert" className="form-notice-muted">
+          {onUseBrowserUpload
+            ? zh
+              ? "原生文件选择不可用（无需重启，直接使用上方「浏览器本地上传」即可导入本机 127.0.0.1）。"
+              : "Native file selection is unavailable in this browser tab (only active when opened via the current launcher); use browser local upload above instead—no restart needed."
+            : t("Native file selection is unavailable. Reopen Intelligence using its current launcher.")}
+        </p>
       </>
     )}
     {error && <p role="alert" className="form-error">{t(error)}</p>}
