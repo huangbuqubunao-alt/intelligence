@@ -1436,9 +1436,9 @@ const LanguageContext = createContext<LanguageContextValue | null>(null);
 
 export function savedLanguage(): UiLanguage {
   try {
-    return window.localStorage.getItem(storageKey) === "en" ? "en" : "zh-CN";
+    return window.localStorage.getItem(storageKey) === "zh-CN" ? "zh-CN" : "en";
   } catch {
-    return "zh-CN";
+    return "en";
   }
 }
 
