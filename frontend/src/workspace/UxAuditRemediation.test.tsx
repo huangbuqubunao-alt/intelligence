@@ -4,6 +4,7 @@ import { readPersonalNote, savePersonalNote } from "./personalNotes";
 import { ReaderPersonalNoteCard } from "./ReaderPersonalNoteCard";
 import { UiLanguageProvider } from "./uiLanguage";
 import { exportObsidianVaultBundle } from "./WorkspaceAiWidgets";
+import { App } from "./App";
 
 function okJson(payload: unknown): Promise<Response> {
   return Promise.resolve(
@@ -124,5 +125,43 @@ describe("UX Audit Remediation (2026-11-30 Chrome User Trial)", () => {
     await waitFor(() => {
       expect(requests).toHaveLength(1);
     });
+  });
+
+  it("P2-10: Topics renders distilled local ai_topic_clusters even when native Intelligence topics are empty", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((input: string) => {
+        if (input.endsWith("/topics")) {
+          return okJson({
+            topics: [],
+            ai_topic_clusters: [
+              {
+                name: "城市微气候测温",
+                video_count: 2,
+                avg_score: 8.4,
+                latest_headline_zh: "树荫与日照表面温差达 8°C–9°C",
+                latest_published_at: "2026-11-30T10:00:00Z",
+                source_channels: ["本地文档"],
+                video_ids: ["v1", "v2"],
+              },
+            ],
+          });
+        }
+        if (input.endsWith("/research")) {
+          return okJson({ research: [], total: 0, offset: 0, limit: 25 });
+        }
+        if (input.includes("/creator-following")) {
+          return okJson({ available: false, reason_code: "DISABLED" });
+        }
+        return okJson({});
+      }),
+    );
+
+    location.hash = "#Topics";
+    render(<App />);
+
+    expect(await screen.findByText("城市微气候测温")).toBeTruthy();
+    expect(screen.getByText(/树荫与日照表面温差达 8°C–9°C/)).toBeTruthy();
+    expect(screen.queryByText(/No Topics yet/i)).toBeNull();
   });
 });

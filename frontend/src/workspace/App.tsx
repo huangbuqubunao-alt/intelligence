@@ -10346,7 +10346,22 @@ function Topics({
       window.removeEventListener("storage", syncTags);
     };
   }, []);
-  const list = useRemote<{ topics: Topic[] }>("/topics", refresh, undefined, true, true);
+  type AiTopicCluster = {
+    name: string;
+    video_count: number;
+    avg_score?: number | null;
+    latest_headline_zh?: string;
+    latest_published_at?: string;
+    source_channels?: string[];
+    video_ids?: string[];
+  };
+  const list = useRemote<{ topics: Topic[]; ai_topic_clusters?: AiTopicCluster[] }>(
+    "/topics",
+    refresh,
+    undefined,
+    true,
+    true,
+  );
   const [selected, setSelected] = useState<string | null>(
     () => targetTopicId ?? consumeOriginRestore?.() ?? null,
   );
@@ -10549,7 +10564,77 @@ function Topics({
         ) : null}
       </section>
     ) : null;
-    if (!allTopics.length) {
+    const unlistedAiClusters = (list.data?.ai_topic_clusters ?? []).filter((cluster) => {
+      const name = (cluster.name ?? "").trim();
+      return name.length > 0 && !allTopics.some((tp) => tp.name.trim() === name);
+    });
+    const aiClustersSection = unlistedAiClusters.length ? (
+      <section
+        className="ai-topic-clusters-section"
+        aria-label={zh ? "提炼主题聚类" : "Distilled topic clusters"}
+      >
+        <div className="topics-personal-tags-head">
+          <strong>
+            {zh
+              ? `提炼主题聚类 (${unlistedAiClusters.length})`
+              : `Distilled topic clusters (${unlistedAiClusters.length})`}
+          </strong>
+        </div>
+        <div className="compact-list content-media-list">
+          {unlistedAiClusters.map((cluster) => (
+            <div className="list-row content-media-row" key={cluster.name}>
+              <div className="content-media-lead">
+                <span className="provider-glyph provider-local" aria-hidden="true">
+                  <PhosphorIcon name="sparkle" weight="regular" size={16} />
+                </span>
+                <span className="content-media-copy">
+                  <strong>{cluster.name}</strong>
+                  {cluster.latest_headline_zh ? (
+                    <span className="content-ai-headline">{cluster.latest_headline_zh}</span>
+                  ) : null}
+                  <small className="tabular-nums">
+                    {[
+                      zh ? `${cluster.video_count} 篇资料` : `${cluster.video_count} items`,
+                      typeof cluster.avg_score === "number"
+                        ? zh
+                          ? `均分 ${cluster.avg_score.toFixed(1)}`
+                          : `Avg ${cluster.avg_score.toFixed(1)}`
+                        : null,
+                      cluster.source_channels && cluster.source_channels.length > 0
+                        ? cluster.source_channels.join(" / ")
+                        : null,
+                    ]
+                      .filter(Boolean)
+                      .join(" · ")}
+                  </small>
+                </span>
+              </div>
+              <div className="button-row">
+                {onBrowseTopicContent ? (
+                  <button
+                    type="button"
+                    className="button button-secondary button-small"
+                    onClick={() => onBrowseTopicContent(cluster.name)}
+                  >
+                    {zh ? "查看内容" : "Browse content"}
+                  </button>
+                ) : null}
+                {onAskTopicResearch ? (
+                  <button
+                    type="button"
+                    className="button button-ghost button-small"
+                    onClick={() => onAskTopicResearch(cluster.name)}
+                  >
+                    {zh ? "专题追问" : "Ask topic"}
+                  </button>
+                ) : null}
+              </div>
+            </div>
+          ))}
+        </div>
+      </section>
+    ) : null;
+    if (!allTopics.length && !unlistedAiClusters.length) {
       return (
         <div className="empty-state-stack">
           {personalTagsCard}
@@ -10564,6 +10649,14 @@ function Topics({
               {t("Add content")}
             </button>
           ) : null}
+        </div>
+      );
+    }
+    if (!allTopics.length && unlistedAiClusters.length > 0) {
+      return (
+        <div className="content-library-shell">
+          {personalTagsCard}
+          {aiClustersSection}
         </div>
       );
     }
@@ -10711,6 +10804,7 @@ function Topics({
             </button>
           </div>
         )}
+        {aiClustersSection}
       </div>
     );
   }

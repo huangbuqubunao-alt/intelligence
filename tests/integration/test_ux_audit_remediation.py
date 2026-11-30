@@ -318,3 +318,118 @@ def test_p2_03_embedded_mp4_subtitles_extracted_without_whisper(
     assert len(loaded.cues) == 2
     assert "树荫测温 24°C" in loaded.cues[0].text
     assert "日照测温 32°C" in loaded.cues[1].text
+
+
+def test_p1_04_cross_source_numeric_synthesis_preserved_and_conflict_rejected(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def _qa_stub(*, system_prompt: str, user_prompt: str, **_kw: object) -> tuple[dict[str, object], str, str]:
+        del system_prompt, user_prompt
+        return (
+            {
+                "answerable": True,
+                "answer_zh": (
+                    "上午温差为 8°C，午间温差为 9°C [E1][E2]。"
+                    "两篇记录均为单点表面温度对比，不能直接推断因果关系 [E1][E2]。"
+                ),
+                "key_takeaways_zh": [
+                    "上午十点树荫 24°C 与日照 32°C 相差 8°C，午间一点树荫 26°C 与日照 35°C 相差 9°C [E1][E2]"
+                ],
+                "action_items_zh": ["补充全天连续采样点以验证趋势 [E1][E2]"],
+                "citations": [
+                    {"ref": "E1", "note_zh": "上午十点树荫 24°C，日照 32°C，两者相差 8°C。"},
+                    {"ref": "E2", "note_zh": "午间一点树荫 26°C，日照 35°C，两者相差 9°C。"},
+                ],
+            },
+            "ollama",
+            "qwen3.5:9b",
+        )
+
+    env = _build_env(tmp_path, monkeypatch, completer=_StubCompleter(_qa_stub))
+    repo = env["repo"]
+    data_root = env["data_root"]
+    hub = env["hub"]
+    provider = LocalContentProvider(repo, data_root, now=lambda: NOW)
+
+    b1 = "上午十点树荫 24°C，日照 32°C，两者相差 8°C。".encode("utf-8")
+    b2 = "午间一点树荫 26°C，日照 35°C，两者相差 9°C。".encode("utf-8")
+    r1 = provider.import_stream("morning.md", io.BytesIO(b1), len(b1))
+    r2 = provider.import_stream("noon.md", io.BytesIO(b2), len(b2))
+
+    session = hub.ask_research_question(
+        {
+            "question": "上午和午间的温差分别是多少？能直接推断因果关系吗？",
+            "video_ids": [r1.content_id, r2.content_id],
+        }
+    )["session"]
+    assert session["scope"]["refused"] is False
+    assert "8°C" in str(session["answer_zh"])
+    assert "9°C" in str(session["answer_zh"])
+
+    from youtube_intel.workspace_intelligence_hub import (
+        _evaluate_clause_against_cited_evidence,
+    )
+
+    ok_swap, err_swap, grade_swap = _evaluate_clause_against_cited_evidence(
+        "甲产品收入增长 10% [E1]",
+        ["甲产品收入增长 20%，乙产品收入增长 10%。"],
+    )
+    assert ok_swap is False
+    assert err_swap == "CITATION_FACT_CONFLICT"
+    assert grade_swap == "REJECTED"
+
+
+def test_p1_05_and_p2_10_domain_neutral_cluster_and_topics_endpoint_parity(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def _non_ai_stub(*, system_prompt: str, user_prompt: str, **_kw: object) -> tuple[dict[str, object], str, str]:
+        del system_prompt, user_prompt
+        return (
+            {
+                "headline_zh": "城市地表微气候上午实测温差达 8°C",
+                "summary_zh": "上午十点树荫 24°C，日照路面 32°C，两者相差 8°C。",
+                "score": 8.2,
+                "score_reason_zh": "实测温度数据明确，可直接用于城市热岛比较。",
+                "recommendation_tier": "MUST_WATCH",
+                "content_bucket": "DEEP_DIVE",
+                "topics_zh": ["城市微气候测温"],
+                "topic_cluster_zh": "",
+                "core_points": [
+                    {
+                        "text_zh": "上午树荫 24°C，日照 32°C，两者相差 8°C。",
+                        "section_index": 0,
+                        "evidence_quote": "上午十点树荫 24°C，日照 32°C，两者相差 8°C。",
+                    }
+                ],
+                "product_opportunities_zh": [],
+                "business_opportunities_zh": [],
+                "filtered_noise_zh": [],
+            },
+            "ollama",
+            "qwen3.5:9b",
+        )
+
+    env = _build_env(tmp_path, monkeypatch, completer=_StubCompleter(_non_ai_stub))
+    repo = env["repo"]
+    data_root = env["data_root"]
+    hub = env["hub"]
+    fast_app = env["fast_app"]
+    provider = LocalContentProvider(repo, data_root, now=lambda: NOW)
+
+    b1 = "上午十点树荫 24°C，日照 32°C，两者相差 8°C。".encode("utf-8")
+    res = provider.import_stream("urban-heat.md", io.BytesIO(b1), len(b1))
+    dist = hub.distill_video(res.content_id)
+    brief = dist["ai_brief"]
+
+    assert brief["topic_cluster_zh"] == "城市微气候测温"
+    assert brief["topic_cluster_zh"] != "AI Agent 与自动化架构"
+
+    status_code, payload = fast_app.handle("GET", "/api/v1/topics")
+    assert status_code == 200
+    clusters = payload.get("ai_topic_clusters") or []
+    matched = [c for c in clusters if c.get("name") == "城市微气候测温"]
+    assert len(matched) == 1
+    assert matched[0]["video_count"] == 1
+    assert res.content_id in matched[0]["video_ids"]
