@@ -44,7 +44,11 @@ export async function api<T>(path: string, options: RequestInit = {}): Promise<T
   return body;
 }
 
-export const post = <T>(path: string, body: object) => api<T>(path, { method: "POST", body: JSON.stringify(body) });
+export const post = <T>(
+  path: string,
+  body: object,
+  options?: Pick<RequestInit, "signal">,
+) => api<T>(path, { method: "POST", body: JSON.stringify(body), ...options });
 export async function uploadZip<T>(path: string, file: File): Promise<T> {
   const response = await fetch(`/api/v1${path}`, {
     method: "POST",

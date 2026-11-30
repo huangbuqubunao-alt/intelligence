@@ -2816,18 +2816,36 @@ const FRAME_KIND_LABELS: Record<string, { zh: string; en: string }> = {
   OTHER: { zh: "画面", en: "Frame" },
 };
 
+function useElapsedSeconds(active: boolean): number {
+  const [elapsed, setElapsed] = useState(0);
+  useEffect(() => {
+    if (!active) {
+      setElapsed(0);
+      return;
+    }
+    setElapsed(0);
+    const timer = window.setInterval(() => {
+      setElapsed((prev) => prev + 1);
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [active]);
+  return elapsed;
+}
+
 export function WorkspaceVisualKeyframePanel({
   videoId,
   isLocalVideo,
   ffmpegAvailable,
   visualAnalysis,
   onCompleted,
+  onSeekSeconds,
 }: {
   videoId: string;
   isLocalVideo: boolean;
   ffmpegAvailable?: boolean;
   visualAnalysis: VideoVisualAnalysis | null;
   onCompleted: () => void;
+  onSeekSeconds?: (seconds: number) => void;
 }) {
   const { language } = useUiLanguage();
   const zh = language === "zh-CN";
@@ -2835,6 +2853,7 @@ export function WorkspaceVisualKeyframePanel({
     visualAnalysis,
   );
   const [busy, setBusy] = useState(false);
+  const [statusNotice, setStatusNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [errorAction, setErrorAction] = useState<{ label: string; href: string } | null>(
     null,
@@ -2845,6 +2864,12 @@ export function WorkspaceVisualKeyframePanel({
   const closeBtnRef = useRef<HTMLButtonElement | null>(null);
   const returnFocusRef = useRef<HTMLElement | null>(null);
   const prevActiveIndexRef = useRef<number | null>(null);
+  const visualAbortRef = useRef<AbortController | null>(null);
+  const elapsedSeconds = useElapsedSeconds(busy);
+
+  useEffect(() => () => {
+    visualAbortRef.current?.abort();
+  }, []);
 
   const analysisKey = visualAnalysis
     ? `${visualAnalysis.video_id}|${visualAnalysis.updated_at}|${visualAnalysis.frame_count}`
@@ -2939,13 +2964,18 @@ export function WorkspaceVisualKeyframePanel({
 
   const runVisualAnalysis = async () => {
     if (busy || ffmpegAvailable === false) return;
+    visualAbortRef.current?.abort();
+    const controller = new AbortController();
+    visualAbortRef.current = controller;
     setBusy(true);
+    setStatusNotice(null);
     setError(null);
     setErrorAction(null);
     try {
       const res = await post<{ analysis?: unknown }>(
         `/workspace-ai/videos/${encodeURIComponent(videoId)}/visual-analysis`,
         {},
+        { signal: controller.signal },
       );
       const parsed = readVideoVisualAnalysis(res?.analysis);
       if (parsed) {
@@ -2953,6 +2983,10 @@ export function WorkspaceVisualKeyframePanel({
       }
       onCompleted();
     } catch (err) {
+      if (err instanceof DOMException && err.name === "AbortError") {
+        setStatusNotice(zh ? "已取消本次关键画面分析。" : "Visual analysis cancelled.");
+        return;
+      }
       const code = err instanceof ApiRequestError ? err.code : undefined;
       const serverMsg =
         err instanceof ApiRequestError
@@ -3005,9 +3039,20 @@ export function WorkspaceVisualKeyframePanel({
         });
       }
     } finally {
+      if (visualAbortRef.current === controller) {
+        visualAbortRef.current = null;
+      }
       setBusy(false);
     }
   };
+
+  const cancelVisualAnalysis = () => {
+    visualAbortRef.current?.abort();
+  };
+
+  const hasAnyTranscript = Boolean(
+    analysis?.frames.some((frame) => frame.nearby_transcript.trim().length > 0),
+  );
 
   const activeFrame =
     activeIndex !== null && activeIndex >= 0 && activeIndex < visibleFrames.length
@@ -3050,12 +3095,21 @@ export function WorkspaceVisualKeyframePanel({
               <PhosphorIcon name="sparkle" size={13} />
               {busy
                 ? zh
-                  ? "正在提取关键画面并融合解读…"
-                  : "Extracting frames & analyzing…"
+                  ? `正在提取关键画面并解读… (${elapsedSeconds}s)`
+                  : `Extracting frames & analyzing… (${elapsedSeconds}s)`
                 : zh
                   ? "结合画面分析关键帧"
                   : "Analyze key frames"}
             </button>
+            {busy ? (
+              <button
+                type="button"
+                className="button button-ghost button-small"
+                onClick={cancelVisualAnalysis}
+              >
+                {zh ? "取消" : "Cancel"}
+              </button>
+            ) : null}
           </div>
         </div>
       ) : (
@@ -3063,7 +3117,13 @@ export function WorkspaceVisualKeyframePanel({
           <div className="visual-keyframe-header">
             <div className="visual-keyframe-title-row">
               <h3 className="visual-keyframe-heading">
-                {zh ? "关键画面与字幕融合解读" : "Key Frames & Visual Insights"}
+                {hasAnyTranscript
+                  ? zh
+                    ? "关键画面与字幕融合解读"
+                    : "Key Frames & Visual Insights"
+                  : zh
+                    ? "关键画面视觉解读（无字幕）"
+                    : "Key Frames Visual Insights (No transcript)"}
               </h3>
               <span className="visual-keyframe-meta-pill">
                 {zh
@@ -3112,12 +3172,21 @@ export function WorkspaceVisualKeyframePanel({
               >
                 {busy
                   ? zh
-                    ? "正在提取关键画面并融合解读…"
-                    : "Re-analyzing frames…"
+                    ? `正在重新分析… (${elapsedSeconds}s)`
+                    : `Re-analyzing… (${elapsedSeconds}s)`
                   : zh
                     ? "重新分析画面"
                     : "Re-analyze frames"}
               </button>
+              {busy ? (
+                <button
+                  type="button"
+                  className="button button-ghost button-small"
+                  onClick={cancelVisualAnalysis}
+                >
+                  {zh ? "取消" : "Cancel"}
+                </button>
+              ) : null}
             </div>
           </div>
 
@@ -3136,41 +3205,58 @@ export function WorkspaceVisualKeyframePanel({
             {visibleFrames.map((frame, idx) => {
               const kindEntry = FRAME_KIND_LABELS[frame.frame_kind] ?? FRAME_KIND_LABELS.OTHER;
               const kindLabel = zh ? kindEntry.zh : kindEntry.en;
+              const seekSeconds = Math.max(0, Math.floor(frame.timestamp_ms / 1000));
               return (
-                <button
-                  key={frame.frame_id}
-                  type="button"
-                  className="visual-keyframe-card"
-                  onClick={(e) => {
-                    returnFocusRef.current = e.currentTarget;
-                    setActiveIndex(idx);
-                  }}
-                >
-                  <div className="visual-keyframe-thumb-wrap">
-                    <img
-                      className="visual-keyframe-thumb"
-                      src={frame.image_url}
-                      alt={`${frame.timestamp_label} ${frame.title_zh}`}
-                      loading="lazy"
-                    />
-                    <span className="visual-keyframe-timecode">{frame.timestamp_label}</span>
-                    <span className="visual-keyframe-kind-badge">{kindLabel}</span>
-                  </div>
-                  <div className="visual-keyframe-card-body">
-                    <p className="visual-keyframe-card-title">{frame.title_zh}</p>
-                    <p className="visual-keyframe-card-detail">{frame.visual_detail_zh}</p>
-                    {frame.transcript_fusion_zh ? (
-                      <p className="visual-keyframe-card-fusion">
-                        {frame.transcript_fusion_zh}
-                      </p>
-                    ) : null}
-                  </div>
-                </button>
+                <div className="visual-keyframe-card-slot" key={frame.frame_id}>
+                  <button
+                    type="button"
+                    className="visual-keyframe-card"
+                    onClick={(e) => {
+                      returnFocusRef.current = e.currentTarget;
+                      setActiveIndex(idx);
+                    }}
+                  >
+                    <div className="visual-keyframe-thumb-wrap">
+                      <img
+                        className="visual-keyframe-thumb"
+                        src={frame.image_url}
+                        alt={`${frame.timestamp_label} ${frame.title_zh}`}
+                        loading="lazy"
+                      />
+                      <span className="visual-keyframe-timecode">{frame.timestamp_label}</span>
+                      <span className="visual-keyframe-kind-badge">{kindLabel}</span>
+                    </div>
+                    <div className="visual-keyframe-card-body">
+                      <p className="visual-keyframe-card-title">{frame.title_zh}</p>
+                      <p className="visual-keyframe-card-detail">{frame.visual_detail_zh}</p>
+                      {frame.transcript_fusion_zh ? (
+                        <p className="visual-keyframe-card-fusion">
+                          {frame.transcript_fusion_zh}
+                        </p>
+                      ) : null}
+                    </div>
+                  </button>
+                  {onSeekSeconds ? (
+                    <button
+                      type="button"
+                      className="button button-ghost button-small visual-keyframe-seek-btn"
+                      onClick={() => onSeekSeconds(seekSeconds)}
+                    >
+                      {zh ? `跳至 ${frame.timestamp_label} 播放` : `Jump to ${frame.timestamp_label}`}
+                    </button>
+                  ) : null}
+                </div>
               );
             })}
           </div>
         </>
       )}
+
+      {statusNotice ? (
+        <p className="hint" role="status">
+          {statusNotice}
+        </p>
+      ) : null}
 
       {error ? (
         <p className="form-error" role="alert">
@@ -3225,9 +3311,34 @@ export function WorkspaceVisualKeyframePanel({
               </p>
               {activeFrame.transcript_fusion_zh ? (
                 <p className="visual-keyframe-card-detail">
-                  <strong>{zh ? "音画融合：" : "Transcript fusion: "}</strong>
+                  <strong>
+                    {hasAnyTranscript
+                      ? zh
+                        ? "音画融合："
+                        : "Transcript fusion: "
+                      : zh
+                        ? "画面补充说明："
+                        : "Visual notes: "}
+                  </strong>
                   {activeFrame.transcript_fusion_zh}
                 </p>
+              ) : null}
+              {onSeekSeconds ? (
+                <div className="button-row">
+                  <button
+                    type="button"
+                    className="button button-secondary button-small"
+                    onClick={() => {
+                      const targetSec = Math.max(0, Math.floor(activeFrame.timestamp_ms / 1000));
+                      setActiveIndex(null);
+                      onSeekSeconds(targetSec);
+                    }}
+                  >
+                    {zh
+                      ? `跳至 ${activeFrame.timestamp_label} 播放`
+                      : `Jump player to ${activeFrame.timestamp_label}`}
+                  </button>
+                </div>
               ) : null}
               {activeFrame.nearby_transcript ? (
                 <p className="visual-keyframe-card-fusion">
@@ -3719,8 +3830,15 @@ export function WorkspaceAiResearchPanel({
   const [sessionSearch, setSessionSearch] = useState("");
   const [pinnedOnlyHistory, setPinnedOnlyHistory] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [askStatusNotice, setAskStatusNotice] = useState<string | null>(null);
   const [sessionMutatingId, setSessionMutatingId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const researchAbortRef = useRef<AbortController | null>(null);
+  const askElapsedSeconds = useElapsedSeconds(busy);
+
+  useEffect(() => () => {
+    researchAbortRef.current?.abort();
+  }, []);
   const [copied, setCopied] = useState(false);
   const [copiedPlain, setCopiedPlain] = useState(false);
   const [clipboardCopyError, setClipboardCopyError] = useState<string | null>(null);
@@ -4035,7 +4153,11 @@ export function WorkspaceAiResearchPanel({
     if (expandAll) {
       resetAllScopes();
     }
+    researchAbortRef.current?.abort();
+    const controller = new AbortController();
+    researchAbortRef.current = controller;
     setBusy(true);
+    setAskStatusNotice(null);
     setError(null);
     try {
       const payload: Record<string, unknown> = { question: clean };
@@ -4048,7 +4170,11 @@ export function WorkspaceAiResearchPanel({
           if (selectedTopic) payload.topic_cluster = selectedTopic;
         }
       }
-      const res = await post<{ session?: unknown }>("/workspace-ai/research/ask", payload);
+      const res = await post<{ session?: unknown }>(
+        "/workspace-ai/research/ask",
+        payload,
+        { signal: controller.signal },
+      );
       const session = readAiResearchSession(res.session);
       if (!session) throw new Error("INVALID_SESSION");
       setActiveSession(session);
@@ -4060,6 +4186,10 @@ export function WorkspaceAiResearchPanel({
       );
       setQuestionInput("");
     } catch (err) {
+      if (err instanceof DOMException && err.name === "AbortError") {
+        setAskStatusNotice(zh ? "已取消本次跨来源提问。" : "Research query cancelled.");
+        return;
+      }
       const code = err instanceof ApiRequestError ? err.code : undefined;
       setError(
         code === "NO_GROUNDED_CONTENT" || code === "INSUFFICIENT_MATERIAL"
@@ -4079,8 +4209,15 @@ export function WorkspaceAiResearchPanel({
             : "Cross-video AI Q&A could not complete.",
       );
     } finally {
+      if (researchAbortRef.current === controller) {
+        researchAbortRef.current = null;
+      }
       setBusy(false);
     }
+  };
+
+  const cancelAsk = () => {
+    researchAbortRef.current?.abort();
   };
 
   const handleSubmit = (event: FormEvent) => {
@@ -4624,9 +4761,29 @@ export function WorkspaceAiResearchPanel({
           ) : null}
         </div>
         <button type="submit" className="button button-primary" disabled={busy || isEmptyLibrary || !questionInput.trim()}>
-          {busy ? (zh ? "正在检索并推演…" : "Synthesizing…") : zh ? "AI 提问" : "Ask AI"}
+          {busy
+            ? zh
+              ? `正在检索并推演… (${askElapsedSeconds}s)`
+              : `Synthesizing… (${askElapsedSeconds}s)`
+            : zh
+              ? "AI 提问"
+              : "Ask AI"}
         </button>
+        {busy ? (
+          <button
+            type="button"
+            className="button button-ghost button-small"
+            onClick={cancelAsk}
+          >
+            {zh ? "取消" : "Cancel"}
+          </button>
+        ) : null}
       </form>
+      {askStatusNotice ? (
+        <p className="hint" role="status">
+          {askStatusNotice}
+        </p>
+      ) : null}
 
       {isEmptyLibrary ? (
         <div className="research-empty-library-guide" role="status">

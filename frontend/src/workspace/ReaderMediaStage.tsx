@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { PhosphorIcon } from "./ui/phosphorIcons";
 
 export function formatHumanDuration(seconds: number): string {
@@ -94,6 +94,7 @@ export type ReaderMediaStageProps = {
   evidenceCount?: number;
   transcriptAvailable?: boolean;
   onOpenEvidenceDrawer?: () => void;
+  seekTarget?: { seconds: number; nonce: number } | null;
 };
 
 export function ReaderMediaStage({
@@ -119,9 +120,41 @@ export function ReaderMediaStage({
   evidenceCount = 0,
   transcriptAvailable = false,
   onOpenEvidenceDrawer,
+  seekTarget = null,
 }: ReaderMediaStageProps) {
   const [retryNonce, setRetryNonce] = useState(0);
+  const videoRef = useRef<HTMLVideoElement | null>(null);
   const errorInfo = mediaErrorCode !== null ? describeMediaPlaybackError(mediaErrorCode, zhReader) : null;
+
+  useEffect(() => {
+    if (!playing || !seekTarget) return;
+    const videoEl = videoRef.current;
+    if (!videoEl) return;
+    const applySeek = () => {
+      try {
+        videoEl.currentTime = Math.max(0, seekTarget.seconds);
+      } catch {
+        /* ignore seek errors when media is not yet seekable */
+      }
+      if (typeof videoEl.play === "function") {
+        void Promise.resolve(videoEl.play()).catch(() => {});
+      }
+      if (typeof videoEl.scrollIntoView === "function") {
+        videoEl.scrollIntoView({ behavior: "smooth", block: "nearest" });
+      }
+    };
+    if (videoEl.readyState >= 1) {
+      applySeek();
+      return;
+    }
+    const onMetadata = () => {
+      applySeek();
+    };
+    videoEl.addEventListener("loadedmetadata", onMetadata, { once: true });
+    return () => {
+      videoEl.removeEventListener("loadedmetadata", onMetadata);
+    };
+  }, [playing, seekTarget, localMediaSrc, retryNonce]);
 
   const handleRetryClick = () => {
     setRetryNonce((value) => value + 1);
@@ -137,6 +170,7 @@ export function ReaderMediaStage({
         <div className="reader-inline-player-wrap">
           {errorInfo === null ? (
             <video
+              ref={videoRef}
               key={`video-${localMediaSrc}-${retryNonce}`}
               className="reader-inline-player"
               controls

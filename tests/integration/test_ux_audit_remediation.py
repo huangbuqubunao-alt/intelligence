@@ -433,3 +433,96 @@ def test_p1_05_and_p2_10_domain_neutral_cluster_and_topics_endpoint_parity(
     assert len(matched) == 1
     assert matched[0]["video_count"] == 1
     assert res.content_id in matched[0]["video_ids"]
+
+
+def test_p2_05_blank_and_portrait_frames_filtered_out(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import subprocess
+
+    from youtube_intel.offline_transcription import media_tool
+    from youtube_intel.visual_keyframes import (
+        extract_video_keyframes,
+        is_blank_or_solid_frame,
+    )
+
+    assert is_blank_or_solid_frame(bytes([255] * 72)) is True
+    assert is_blank_or_solid_frame(bytes(range(72))) is False
+
+    ffmpeg = media_tool("ffmpeg")
+    if ffmpeg is None:
+        pytest.skip("ffmpeg required for blank-frame test")
+
+    # Build a 4s MP4: 0-2s solid white blank screen + 2-4s textured SMPTE testsrc grid
+    mp4_path = tmp_path / "white-then-chart.mp4"
+    subprocess.run(
+        [
+            ffmpeg,
+            "-y",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=white:s=320x240:d=2",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=s=320x240:d=2",
+            "-filter_complex",
+            "[0:v][1:v]concat=n=2:v=1:a=0[v]",
+            "-map",
+            "[v]",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            str(mp4_path),
+        ],
+        check=True,
+    )
+    kf_out = tmp_path / "kf_out"
+    frames = extract_video_keyframes(mp4_path, kf_out, duration_seconds=4.0, max_frames=4)
+    assert len(frames) >= 1
+    assert all(not kf.is_blank for kf in frames)
+    assert all(kf.timestamp_ms >= 1800 for kf in frames)
+
+    # Also verify SPEAKER / OTHER cannot leak into informative slides/charts even if vision returns has_visual_info=True
+    env = _build_env(tmp_path / "hub_env", monkeypatch)
+    repo = env["repo"]
+    data_root = env["data_root"]
+    hub = env["hub"]
+    provider = LocalContentProvider(repo, data_root, now=lambda: NOW)
+    raw = mp4_path.read_bytes()
+    imp = provider.import_stream("speaker-leak.mp4", io.BytesIO(raw), len(raw))
+
+    def _leaky_vision(*, image_paths: list[Path], **_kw: object):
+        return (
+            {
+                "visual_summary_zh": "仅基于可见画面客观描述。",
+                "visual_takeaways_zh": ["包含图表与测试画面。"],
+                "frames": [
+                    {
+                        "frame_index": idx,
+                        "frame_kind": "SPEAKER" if idx == 1 else "CHART",
+                        "has_visual_info": True,
+                        "title_zh": f"测试帧 {idx}",
+                        "visual_detail_zh": f"细节 {idx}",
+                    }
+                    for idx in range(1, len(image_paths) + 1)
+                ],
+            },
+            "ollama",
+            "qwen3.5:9b",
+        )
+
+    monkeypatch.setattr(hub, "_complete_vision_json", _leaky_vision)
+    result = hub.analyze_video_keyframes(imp.content_id)
+    analysis = result["analysis"]
+    assert isinstance(analysis, dict)
+    out_frames = analysis["frames"]
+    assert isinstance(out_frames, list) and len(out_frames) >= 1
+    assert out_frames[0]["frame_kind"] == "SPEAKER"
+    assert out_frames[0]["has_visual_info"] is False
+    assert out_frames[0]["transcript_fusion_zh"] == ""

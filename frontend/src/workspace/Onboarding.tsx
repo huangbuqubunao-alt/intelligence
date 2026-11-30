@@ -48,6 +48,11 @@ export function FirstRunOnboarding({ onAddFollowing, onSkip, initialStep = 0, on
   const [step, setStep] = useState(
     initialStep >= 0 && initialStep <= 2 ? initialStep : 0,
   );
+  const goToStep = (next: number) => {
+    const clamped = next >= 0 && next <= 2 ? next : 0;
+    setStep(clamped);
+    setOnboardingReturnStep(clamped);
+  };
   const steps = ["1. Core flow", "2. Local & privacy", "3. First import"] as const;
   return <section className="onboarding-panel" aria-labelledby="onboarding-title">
     <div className="onboarding-progress" aria-label={`${t("Onboarding step")} ${step + 1} / 3`}>
@@ -60,7 +65,7 @@ export function FirstRunOnboarding({ onAddFollowing, onSkip, initialStep = 0, on
             type="button"
             aria-current={step === idx ? "step" : undefined}
             className={step === idx ? "is-active" : step > idx ? "is-done" : undefined}
-            onClick={() => setStep(idx)}
+            onClick={() => goToStep(idx)}
           >
             {t(label)}
           </button>
@@ -117,8 +122,8 @@ export function FirstRunOnboarding({ onAddFollowing, onSkip, initialStep = 0, on
       <div className="onboarding-actions">
         <button className="button button-ghost" onClick={onSkip}>{t("Skip for now")}</button>
         <div className="onboarding-actions-primary">
-          {step > 0 && <button className="button button-secondary" onClick={() => setStep(step - 1)}>{t("Back")}</button>}
-          <button className="button button-primary" onClick={step === 2 ? onAddFollowing : () => setStep(step + 1)}>{t(step === 2 ? "Add something" : "Continue")}</button>
+          {step > 0 && <button className="button button-secondary" onClick={() => goToStep(step - 1)}>{t("Back")}</button>}
+          <button className="button button-primary" onClick={step === 2 ? onAddFollowing : () => goToStep(step + 1)}>{t(step === 2 ? "Add something" : "Continue")}</button>
         </div>
       </div>
     </div>

@@ -300,7 +300,10 @@ def extract_embedded_subtitles(
                 break
         if selected_stream is None:
             return None
-        stream_index = int(selected_stream["index"])  # type: ignore[arg-type]
+        raw_index = selected_stream.get("index")
+        if not isinstance(raw_index, int):
+            return None
+        stream_index = raw_index
         tags = selected_stream.get("tags")
         raw_lang = (
             str(tags.get("language") or "").strip() if isinstance(tags, dict) else ""

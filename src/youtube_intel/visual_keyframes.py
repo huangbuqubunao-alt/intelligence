@@ -49,6 +49,7 @@ class ExtractedKeyframe:
     byte_count: int
     sha256: str
     dhash: int
+    is_blank: bool = False
 
 
 def format_timestamp_label(seconds: float) -> str:
@@ -73,6 +74,19 @@ def compute_dhash_64(gray_9x8: bytes) -> int:
                 digest |= 1 << bit
             bit += 1
     return digest
+
+
+def is_blank_or_solid_frame(gray_9x8: bytes) -> bool:
+    """Return True when a 9x8 grayscale thumbnail has near-zero luminance spread/variance."""
+    if not gray_9x8:
+        return True
+    lo = min(gray_9x8)
+    hi = max(gray_9x8)
+    if (hi - lo) <= 12:
+        return True
+    mean = sum(gray_9x8) / len(gray_9x8)
+    variance = sum((px - mean) ** 2 for px in gray_9x8) / len(gray_9x8)
+    return variance <= 9.0
 
 
 def hamming_distance_64(a: int, b: int) -> int:
@@ -199,7 +213,7 @@ def _extract_single_frame_jpeg(
     ffmpeg_path: str,
     video_path: Path,
     ts_sec: float,
-) -> tuple[bytes, int]:
+) -> tuple[bytes, int, bool]:
     try:
         jpeg_bytes = run_bounded(
             [
@@ -272,7 +286,7 @@ def _extract_single_frame_jpeg(
             "VISUAL_EXTRACTION_FAILED",
             "未能读取关键帧灰度特征矩阵。",
         )
-    return jpeg_bytes, compute_dhash_64(gray_bytes)
+    return jpeg_bytes, compute_dhash_64(gray_bytes), is_blank_or_solid_frame(gray_bytes)
 
 
 def extract_video_keyframes(
@@ -308,15 +322,23 @@ def extract_video_keyframes(
         target_frames=target_frames,
     )
 
-    deduped_raw: list[tuple[float, str, bytes, int]] = []
+    deduped_raw: list[tuple[float, str, bytes, int, bool]] = []
+    first_blank_fallback: tuple[float, str, bytes, int, bool] | None = None
     for ts_sec, reason in candidates:
-        jpeg_bytes, dhash = _extract_single_frame_jpeg(ffmpeg_path, video_path, ts_sec)
+        jpeg_bytes, dhash, is_blank = _extract_single_frame_jpeg(ffmpeg_path, video_path, ts_sec)
+        if is_blank:
+            if first_blank_fallback is None:
+                first_blank_fallback = (ts_sec, reason, jpeg_bytes, dhash, True)
+            continue
         if deduped_raw and any(
             hamming_distance_64(prev_hash, dhash) <= DHASH_DUP_THRESHOLD
-            for _, _, _, prev_hash in deduped_raw
+            for _, _, _, prev_hash, _ in deduped_raw
         ):
             continue
-        deduped_raw.append((ts_sec, reason, jpeg_bytes, dhash))
+        deduped_raw.append((ts_sec, reason, jpeg_bytes, dhash, False))
+
+    if not deduped_raw and first_blank_fallback is not None:
+        deduped_raw.append(first_blank_fallback)
 
     if not deduped_raw:
         raise VisualExtractionError(
@@ -346,7 +368,7 @@ def extract_video_keyframes(
         deduped_raw = [deduped_raw[idx] for idx in sorted(picked_indices)[:target_frames]]
 
     # Enforce cumulative image payload budget across selected frames.
-    bounded_raw: list[tuple[float, str, bytes, int]] = []
+    bounded_raw: list[tuple[float, str, bytes, int, bool]] = []
     running_bytes = 0
     for item in deduped_raw:
         if bounded_raw and running_bytes + len(item[2]) > MAX_TOTAL_VISION_BYTES:
@@ -362,7 +384,7 @@ def extract_video_keyframes(
     old_backup = output_dir.parent / f".old-keyframes-{uuid.uuid4().hex[:8]}"
     try:
         staged_frames: list[ExtractedKeyframe] = []
-        for idx, (ts_sec, reason, jpeg_bytes, dhash) in enumerate(bounded_raw, start=1):
+        for idx, (ts_sec, reason, jpeg_bytes, dhash, is_blank) in enumerate(bounded_raw, start=1):
             ts_ms = max(0, int(round(ts_sec * 1000)))
             frame_id = f"f{idx:02d}-{ts_ms}"
             filename = f"frame_{idx:02d}_{ts_ms:08d}.jpg"
@@ -381,6 +403,7 @@ def extract_video_keyframes(
                     byte_count=len(jpeg_bytes),
                     sha256=hashlib.sha256(jpeg_bytes).hexdigest(),
                     dhash=dhash,
+                    is_blank=is_blank,
                 )
             )
         if output_dir.exists():

@@ -3,8 +3,15 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { readPersonalNote, savePersonalNote } from "./personalNotes";
 import { ReaderPersonalNoteCard } from "./ReaderPersonalNoteCard";
 import { UiLanguageProvider } from "./uiLanguage";
-import { exportObsidianVaultBundle } from "./WorkspaceAiWidgets";
-import { App } from "./App";
+import {
+  exportObsidianVaultBundle,
+  WorkspaceAiResearchPanel,
+  WorkspaceVisualKeyframePanel,
+} from "./WorkspaceAiWidgets";
+import { ReaderMediaStage } from "./ReaderMediaStage";
+import { FirstRunOnboarding, getOnboardingReturnStep } from "./Onboarding";
+import { NativeLocalImport } from "./NativeLocalImport";
+import { App, LIBRARY_CHANGED_STORAGE_KEY } from "./App";
 
 function okJson(payload: unknown): Promise<Response> {
   return Promise.resolve(
@@ -163,5 +170,211 @@ describe("UX Audit Remediation (2026-11-30 Chrome User Trial)", () => {
     expect(await screen.findByText("城市微气候测温")).toBeTruthy();
     expect(screen.getByText(/树荫与日照表面温差达 8°C–9°C/)).toBeTruthy();
     expect(screen.queryByText(/No Topics yet/i)).toBeNull();
+  });
+
+  it("P2-09: hides audio-visual fusion labels when transcript is empty and seeks video player on keyframe jump", () => {
+    const onSeekSeconds = vi.fn();
+    render(
+      <UiLanguageProvider>
+        <WorkspaceVisualKeyframePanel
+          videoId="vid-local-1"
+          isLocalVideo={true}
+          ffmpegAvailable={true}
+          onCompleted={vi.fn()}
+          onSeekSeconds={onSeekSeconds}
+          visualAnalysis={{
+            video_id: "vid-local-1",
+            visual_summary_zh: "仅基于关键画面可见结构整理。",
+            visual_takeaways_zh: ["折线图展示 26°C 与 35°C。"],
+            frame_count: 1,
+            informative_frame_count: 1,
+            provider: "ollama",
+            model: "qwen3.5:9b",
+            updated_at: "2026-11-30T10:00:00Z",
+            frames: [
+              {
+                frame_index: 1,
+                frame_id: "f01-5000",
+                filename: "frame_01_00005000.jpg",
+                timestamp_ms: 5000,
+                timestamp_label: "00:05",
+                selection_reason: "SCENE_CHANGE",
+                frame_kind: "CHART",
+                has_visual_info: true,
+                title_zh: "午间温度折线图",
+                visual_detail_zh: "显示 26°C 与 35°C。",
+                transcript_fusion_zh: "无字幕，仅描述图表数值。",
+                nearby_transcript: "",
+                image_available: true,
+                image_url: "/api/v1/workspace-ai/videos/vid-local-1/keyframes/f01-5000",
+              },
+            ],
+          }}
+        />
+      </UiLanguageProvider>,
+    );
+
+    expect(screen.getByText("关键画面视觉解读（无字幕）")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: /跳至 00:05 播放/ }));
+    expect(onSeekSeconds).toHaveBeenCalledWith(5);
+
+    fireEvent.click(screen.getByRole("button", { name: /午间温度折线图/ }));
+    expect(screen.queryByText("音画融合：")).toBeNull();
+    expect(screen.getByText("画面补充说明：")).toBeTruthy();
+
+    const { container } = render(
+      <ReaderMediaStage
+        zhReader={true}
+        provider="LOCAL"
+        heroPosterUrl={null}
+        isLocalMedia={true}
+        isBilibili={false}
+        isPlayableLocalVideo={true}
+        isPlayableLocalAudio={false}
+        localMediaSrc="/api/v1/videos/vid-local-1/media"
+        playing={true}
+        mediaErrorCode={null}
+        seekTarget={{ seconds: 5, nonce: 1 }}
+        onPlayStart={vi.fn()}
+        onHidePlayer={vi.fn()}
+        onMediaError={vi.fn()}
+        onRetryMedia={vi.fn()}
+      />,
+    );
+    const videoEl = container.querySelector("video") as HTMLVideoElement;
+    expect(videoEl).toBeTruthy();
+    Object.defineProperty(videoEl, "readyState", { value: 2, configurable: true });
+    videoEl.play = vi.fn(() => Promise.resolve());
+    fireEvent(videoEl, new Event("loadedmetadata"));
+    expect(videoEl.currentTime).toBe(5);
+  });
+
+  it("P2-01 & P2-02: persists onboarding step across Continue and shows honest browser upload copy without contradictory alert", () => {
+    render(
+      <UiLanguageProvider>
+        <FirstRunOnboarding
+          onAddFollowing={vi.fn()}
+          onSkip={vi.fn()}
+          onOpenSetup={vi.fn()}
+        />
+      </UiLanguageProvider>,
+    );
+    expect(getOnboardingReturnStep()).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "继续" }));
+    expect(getOnboardingReturnStep()).toBe(1);
+    fireEvent.click(screen.getByRole("button", { name: "继续" }));
+    expect(getOnboardingReturnStep()).toBe(2);
+
+    cleanup();
+    render(
+      <UiLanguageProvider>
+        <NativeLocalImport
+          available={false}
+          onClose={vi.fn()}
+          onSaved={vi.fn()}
+          onYouTube={vi.fn()}
+          onUseBrowserUpload={vi.fn()}
+          errors={{}}
+        />
+      </UiLanguageProvider>,
+    );
+    expect(screen.getByText(/当前为浏览器工作区模式/)).toBeTruthy();
+    expect(screen.queryByText(/file contents are not uploaded through the browser/i)).toBeNull();
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("P2-04: shows Cancel button while asking across sources and aborts request cleanly", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((input: string, init?: RequestInit) => {
+        if (input.includes("/workspace-ai/research/sessions")) {
+          return okJson({
+            sessions: [],
+            can_ask: true,
+            scope_options: {
+              channels: [{ channel_key: "local", channel_name: "本地文档", count: 1 }],
+              providers: ["LOCAL"],
+              topic_clusters: [],
+              videos: [
+                {
+                  video_id: "v1",
+                  title: "上午温差测试记录",
+                  channel_name: "本地文档",
+                  provider: "LOCAL",
+                  has_timed_transcript: false,
+                },
+              ],
+            },
+          });
+        }
+        if (input.endsWith("/workspace-ai/research/ask")) {
+          return new Promise<Response>((_resolve, reject) => {
+            init?.signal?.addEventListener("abort", () => {
+              reject(new DOMException("Aborted", "AbortError"));
+            });
+          });
+        }
+        return okJson({});
+      }),
+    );
+
+    render(
+      <UiLanguageProvider>
+        <WorkspaceAiResearchPanel onOpen={vi.fn()} />
+      </UiLanguageProvider>,
+    );
+
+    const textarea = await screen.findByLabelText("跨视频提问") as HTMLTextAreaElement;
+    await waitFor(() => expect(textarea.disabled).toBe(false));
+    fireEvent.change(textarea, { target: { value: "上午和午间的温差对比？" } });
+    fireEvent.click(screen.getByRole("button", { name: "AI 提问" }));
+
+    const cancelBtn = await screen.findByRole("button", { name: "取消" });
+    fireEvent.click(cancelBtn);
+    expect(await screen.findByText("已取消本次跨来源提问。")).toBeTruthy();
+  });
+
+  it("P2-06 & P2-07: Home shows personal study momentum even without Intelligence cards, and cross-tab storage triggers library reload", async () => {
+    savePersonalNote("local-md-1", {
+      text: "户外温差观察\n- [ ] 测量下午两点",
+      tags: ["实验"],
+    });
+    let videosFetchCount = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((input: string) => {
+        if (input.endsWith("/dashboard")) {
+          return okJson({
+            intelligence: [],
+            pinned_topics: [],
+            needs_attention: [],
+            weekly_v1: [],
+            operations: { source_count: 1 },
+          });
+        }
+        if (input.includes("/videos")) {
+          videosFetchCount += 1;
+          return okJson({ videos: [] });
+        }
+        if (input.endsWith("/research")) {
+          return okJson({ research: [], total: 0, offset: 0, limit: 25 });
+        }
+        if (input.includes("/creator-following")) {
+          return okJson({ available: false, reason_code: "DISABLED" });
+        }
+        return okJson({});
+      }),
+    );
+
+    location.hash = "#Home";
+    render(<App />);
+    expect(await screen.findByText("知识沉淀进度")).toBeTruthy();
+    expect(screen.getByText("测量下午两点")).toBeTruthy();
+
+    const beforeCount = videosFetchCount;
+    window.dispatchEvent(new StorageEvent("storage", { key: LIBRARY_CHANGED_STORAGE_KEY }));
+    await waitFor(() => {
+      expect(videosFetchCount).toBeGreaterThan(beforeCount);
+    });
   });
 });

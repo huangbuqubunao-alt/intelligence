@@ -1816,6 +1816,16 @@ function IntelligenceCard(
   );
 }
 
+export const LIBRARY_CHANGED_STORAGE_KEY = "yia.library.changed.v1";
+
+export function notifyLibraryContentChanged() {
+  try {
+    localStorage.setItem(LIBRARY_CHANGED_STORAGE_KEY, String(Date.now()));
+  } catch {
+    /* ignore storage write failures */
+  }
+}
+
 export function App() {
   const swrStoreRef = useRef<RemoteSwrStore | null>(null);
   if (swrStoreRef.current === null) {
@@ -1881,6 +1891,15 @@ function Workspace() {
     [page, swrStore],
   );
   const [refresh, setRefresh] = useState(0);
+  useEffect(() => {
+    const onLibraryStorage = (event: StorageEvent) => {
+      if (event.key !== LIBRARY_CHANGED_STORAGE_KEY) return;
+      swrStore?.cache.clear();
+      setRefresh((value) => value + 1);
+    };
+    window.addEventListener("storage", onLibraryStorage);
+    return () => window.removeEventListener("storage", onLibraryStorage);
+  }, [swrStore]);
   const [intelListResetSeq, setIntelListResetSeq] = useState(0);
   const [topicListResetSeq, setTopicListResetSeq] = useState(0);
   const [sourceListResetSeq, setSourceListResetSeq] = useState(0);
@@ -2342,6 +2361,7 @@ function Workspace() {
               }}
               onAddContent={() => setAddProvider("YOUTUBE")}
               onSampleImported={(videoId) => {
+                notifyLibraryContentChanged();
                 setRefresh((value) => value + 1);
                 setImported(true);
                 openContent(videoId);
@@ -2356,7 +2376,10 @@ function Workspace() {
           <Sources
             refresh={refresh}
             listResetSeq={sourceListResetSeq}
-            onRefresh={() => setRefresh((value) => value + 1)}
+            onRefresh={() => {
+              notifyLibraryContentChanged();
+              setRefresh((value) => value + 1);
+            }}
             targetSourceId={deltaTarget?.kind === "source" ? deltaTarget.id : null}
             onHashTargetChange={(sourceId) =>
               changeHash(sourceId ? `Following/${encodeURIComponent(sourceId)}` : "Following")
@@ -2646,8 +2669,8 @@ function Workspace() {
           setCmdkOpen(true);
         }}
       />
-      {addProvider !== null && <AddEntry initialLocal={addProvider === "LOCAL"} initialMode={addProvider} onClose={() => setAddProvider(null)} onSaved={() => { setAddProvider(null); setRefresh(value => value + 1); }} onImported={(id, sourceKind) => {
-        setAddProvider(null); setRefresh(value => value + 1); setImported(!sourceKind || sourceKind === "LOCAL"); openContent(id);
+      {addProvider !== null && <AddEntry initialLocal={addProvider === "LOCAL"} initialMode={addProvider} onClose={() => setAddProvider(null)} onSaved={() => { setAddProvider(null); notifyLibraryContentChanged(); setRefresh(value => value + 1); }} onImported={(id, sourceKind) => {
+        setAddProvider(null); notifyLibraryContentChanged(); setRefresh(value => value + 1); setImported(!sourceKind || sourceKind === "LOCAL"); openContent(id);
       }} />}
     </div>
   );
@@ -2915,6 +2938,155 @@ function Dashboard(
       </div>
     </Panel>
   ) : null;
+  const studyMomentumPanel = (() => {
+    const allHomeVideos = videosResp.data?.videos ?? [];
+    const longFormVideos = allHomeVideos.filter((v) => {
+      const b = readVideoAiBrief(v.ai_brief, v.duration_seconds);
+      return Boolean(b && !b.is_short_noise);
+    });
+    const readLongFormCount = longFormVideos.filter((v) => {
+      const b = readVideoAiBrief(v.ai_brief, v.duration_seconds);
+      return b?.is_read === true;
+    }).length;
+    const allChecklistItems = studyCounts.rev >= 0 ? collectWorkspaceChecklistItems() : [];
+    const openChecklistItems = allChecklistItems.filter((item) => !item.checked);
+    const doneChecklistItems = allChecklistItems.filter((item) => item.checked);
+    const videoTitleById = new Map<string, string>();
+    for (const item of allHomeVideos) {
+      const b = readVideoAiBrief(item.ai_brief, item.duration_seconds);
+      videoTitleById.set(item.video_id, b?.headline_zh || item.title || item.video_id);
+    }
+    const visibleChecklistItems =
+      showCompletedTasks || openChecklistItems.length === 0
+        ? allChecklistItems.slice(0, 6)
+        : openChecklistItems.slice(0, 6);
+    if (
+      longFormVideos.length === 0 &&
+      studyCounts.noteCount === 0 &&
+      allChecklistItems.length === 0
+    ) {
+      return null;
+    }
+    const pct =
+      longFormVideos.length > 0
+        ? Math.round((readLongFormCount / longFormVideos.length) * 100)
+        : 0;
+    return (
+      <Panel
+        title={zh ? "知识沉淀进度" : "Study Momentum"}
+        icon="check-circle"
+        className="home-momentum-panel"
+      >
+        {longFormVideos.length > 0 ? (
+          <div className="home-momentum-meter tabular-nums">
+            <div className="home-momentum-meter-head">
+              <span>
+                {zh
+                  ? `已精读 ${readLongFormCount} / ${longFormVideos.length} 篇长内容`
+                  : `Read ${readLongFormCount} / ${longFormVideos.length} long-form items`}
+              </span>
+              <strong>{pct}%</strong>
+            </div>
+            <div className="home-momentum-track" aria-hidden="true">
+              <div className="home-momentum-fill" style={{ width: `${pct}%` }} />
+            </div>
+          </div>
+        ) : null}
+        <p className="hint home-momentum-notes tabular-nums">
+          {zh
+            ? `本机已沉淀 ${studyCounts.noteCount} 篇个人批注 · ${studyCounts.tagCount} 个自建标签`
+            : `${studyCounts.noteCount} personal note(s) · ${studyCounts.tagCount} custom tag(s) saved locally`}
+        </p>
+        {allChecklistItems.length > 0 ? (
+          <div className="home-action-checklist" aria-label={zh ? "笔记行动清单" : "Action checklist"}>
+            <div className="home-action-checklist-head tabular-nums">
+              <span>
+                {zh
+                  ? `待办行动项 (${openChecklistItems.length})`
+                  : `Action items (${openChecklistItems.length} open)`}
+              </span>
+              {doneChecklistItems.length > 0 && openChecklistItems.length > 0 ? (
+                <button
+                  type="button"
+                  className="button button-ghost button-small"
+                  onClick={() => setShowCompletedTasks((prev) => !prev)}
+                >
+                  {showCompletedTasks
+                    ? zh
+                      ? "隐藏已完成"
+                      : "Hide done"
+                    : zh
+                      ? `显示已完成 (${doneChecklistItems.length})`
+                      : `Show done (${doneChecklistItems.length})`}
+                </button>
+              ) : null}
+            </div>
+            <ul className="home-action-checklist-list">
+              {visibleChecklistItems.map((task) => {
+                const sourceTitle = videoTitleById.get(task.videoId) ?? task.videoId;
+                return (
+                  <li
+                    key={`${task.videoId}:${task.lineIndex}`}
+                    className={`home-action-checklist-row${task.checked ? " is-done" : ""}`}
+                  >
+                    <button
+                      type="button"
+                      role="checkbox"
+                      aria-checked={task.checked}
+                      aria-label={
+                        zh
+                          ? `${task.checked ? "取消完成" : "标为完成"}：${task.text}`
+                          : `${task.checked ? "Mark incomplete" : "Mark complete"}: ${task.text}`
+                      }
+                      className={`home-action-check-btn${task.checked ? " is-checked" : ""}`}
+                      onClick={() => togglePersonalNoteChecklistItem(task.videoId, task.lineIndex)}
+                    >
+                      {task.checked ? "✓" : ""}
+                    </button>
+                    <div className="home-action-task-body">
+                      <span className={`home-action-task-text${task.checked ? " is-done" : ""}`}>
+                        {task.text}
+                      </span>
+                      <button
+                        type="button"
+                        className="home-action-source-link"
+                        onClick={() => openContent(task.videoId)}
+                        title={sourceTitle}
+                      >
+                        {sourceTitle} →
+                      </button>
+                    </div>
+                  </li>
+                );
+              })}
+            </ul>
+          </div>
+        ) : null}
+        {studyCounts.noteCount > 0 || studyCounts.tagCount > 0 ? (
+          <div className="button-row">
+            {studyCounts.noteCount > 0 && onOpenNotedContent ? (
+              <button
+                type="button"
+                className="button button-secondary button-small"
+                onClick={onOpenNotedContent}
+              >
+                {zh ? "查看笔记内容" : "Browse noted items"}
+              </button>
+            ) : null}
+            {studyCounts.tagCount > 0 ? (
+              <button
+                type="button"
+                className="button button-ghost button-small"
+                onClick={() => navigate("Topics")}
+              >
+                {zh ? "浏览自建标签" : "View tags in Topics"}
+              </button>
+            ) : null}
+          </div>
+        ) : null}
+      </Panel>
+    );
+  })();
   if (replayingOnboarding || (isFreshLibrary && !onboardingDone)) {
     return (
       <FirstRunOnboarding
@@ -3061,6 +3233,7 @@ function Dashboard(
             </p>
           ) : null}
         </Panel>
+        {studyMomentumPanel}
         {continueReadingPanel}
       </div>
     );
@@ -3280,155 +3453,7 @@ function Dashboard(
           );
         })()}
         {continueReadingPanel}
-        {(() => {
-          const allHomeVideos = videosResp.data?.videos ?? [];
-          const longFormVideos = allHomeVideos.filter((v) => {
-            const b = readVideoAiBrief(v.ai_brief, v.duration_seconds);
-            return Boolean(b && !b.is_short_noise);
-          });
-          const readLongFormCount = longFormVideos.filter((v) => {
-            const b = readVideoAiBrief(v.ai_brief, v.duration_seconds);
-            return b?.is_read === true;
-          }).length;
-          const allChecklistItems = studyCounts.rev >= 0 ? collectWorkspaceChecklistItems() : [];
-          const openChecklistItems = allChecklistItems.filter((item) => !item.checked);
-          const doneChecklistItems = allChecklistItems.filter((item) => item.checked);
-          const videoTitleById = new Map<string, string>();
-          for (const item of allHomeVideos) {
-            const b = readVideoAiBrief(item.ai_brief, item.duration_seconds);
-            videoTitleById.set(item.video_id, b?.headline_zh || item.title || item.video_id);
-          }
-          const visibleChecklistItems =
-            showCompletedTasks || openChecklistItems.length === 0
-              ? allChecklistItems.slice(0, 6)
-              : openChecklistItems.slice(0, 6);
-          if (
-            longFormVideos.length === 0 &&
-            studyCounts.noteCount === 0 &&
-            allChecklistItems.length === 0
-          ) {
-            return null;
-          }
-          const pct =
-            longFormVideos.length > 0
-              ? Math.round((readLongFormCount / longFormVideos.length) * 100)
-              : 0;
-          return (
-            <Panel
-              title={zh ? "知识沉淀进度" : "Study Momentum"}
-              icon="check-circle"
-              className="home-momentum-panel"
-            >
-              {longFormVideos.length > 0 ? (
-                <div className="home-momentum-meter tabular-nums">
-                  <div className="home-momentum-meter-head">
-                    <span>
-                      {zh
-                        ? `已精读 ${readLongFormCount} / ${longFormVideos.length} 篇长内容`
-                        : `Read ${readLongFormCount} / ${longFormVideos.length} long-form items`}
-                    </span>
-                    <strong>{pct}%</strong>
-                  </div>
-                  <div className="home-momentum-track" aria-hidden="true">
-                    <div className="home-momentum-fill" style={{ width: `${pct}%` }} />
-                  </div>
-                </div>
-              ) : null}
-              <p className="hint home-momentum-notes tabular-nums">
-                {zh
-                  ? `本机已沉淀 ${studyCounts.noteCount} 篇个人批注 · ${studyCounts.tagCount} 个自建标签`
-                  : `${studyCounts.noteCount} personal note(s) · ${studyCounts.tagCount} custom tag(s) saved locally`}
-              </p>
-              {allChecklistItems.length > 0 ? (
-                <div className="home-action-checklist" aria-label={zh ? "笔记行动清单" : "Action checklist"}>
-                  <div className="home-action-checklist-head tabular-nums">
-                    <span>
-                      {zh
-                        ? `待办行动项 (${openChecklistItems.length})`
-                        : `Action items (${openChecklistItems.length} open)`}
-                    </span>
-                    {doneChecklistItems.length > 0 && openChecklistItems.length > 0 ? (
-                      <button
-                        type="button"
-                        className="button button-ghost button-small"
-                        onClick={() => setShowCompletedTasks((prev) => !prev)}
-                      >
-                        {showCompletedTasks
-                          ? zh
-                            ? "隐藏已完成"
-                            : "Hide done"
-                          : zh
-                            ? `显示已完成 (${doneChecklistItems.length})`
-                            : `Show done (${doneChecklistItems.length})`}
-                      </button>
-                    ) : null}
-                  </div>
-                  <ul className="home-action-checklist-list">
-                    {visibleChecklistItems.map((task) => {
-                      const sourceTitle = videoTitleById.get(task.videoId) ?? task.videoId;
-                      return (
-                        <li
-                          key={`${task.videoId}:${task.lineIndex}`}
-                          className={`home-action-checklist-row${task.checked ? " is-done" : ""}`}
-                        >
-                          <button
-                            type="button"
-                            role="checkbox"
-                            aria-checked={task.checked}
-                            aria-label={
-                              zh
-                                ? `${task.checked ? "取消完成" : "标为完成"}：${task.text}`
-                                : `${task.checked ? "Mark incomplete" : "Mark complete"}: ${task.text}`
-                            }
-                            className={`home-action-check-btn${task.checked ? " is-checked" : ""}`}
-                            onClick={() => togglePersonalNoteChecklistItem(task.videoId, task.lineIndex)}
-                          >
-                            {task.checked ? "✓" : ""}
-                          </button>
-                          <div className="home-action-task-body">
-                            <span className={`home-action-task-text${task.checked ? " is-done" : ""}`}>
-                              {task.text}
-                            </span>
-                            <button
-                              type="button"
-                              className="home-action-source-link"
-                              onClick={() => openContent(task.videoId)}
-                              title={sourceTitle}
-                            >
-                              {sourceTitle} →
-                            </button>
-                          </div>
-                        </li>
-                      );
-                    })}
-                  </ul>
-                </div>
-              ) : null}
-              {studyCounts.noteCount > 0 || studyCounts.tagCount > 0 ? (
-                <div className="button-row">
-                  {studyCounts.noteCount > 0 && onOpenNotedContent ? (
-                    <button
-                      type="button"
-                      className="button button-secondary button-small"
-                      onClick={onOpenNotedContent}
-                    >
-                      {zh ? "查看笔记内容" : "Browse noted items"}
-                    </button>
-                  ) : null}
-                  {studyCounts.tagCount > 0 ? (
-                    <button
-                      type="button"
-                      className="button button-ghost button-small"
-                      onClick={() => navigate("Topics")}
-                    >
-                      {zh ? "浏览自建标签" : "View tags in Topics"}
-                    </button>
-                  ) : null}
-                </div>
-              ) : null}
-            </Panel>
-          );
-        })()}
+        {studyMomentumPanel}
         {(() => {
           const allRecallVideos = videosResp.data?.videos ?? [];
           const recallDeck = buildActiveRecallDeck(allRecallVideos, intelligence, zh);
@@ -5612,7 +5637,10 @@ function ContentPage(
           setRevision((value) => value + 1);
           onOpen(nextId);
         }}
-        onListChanged={() => setRevision((value) => value + 1)}
+        onListChanged={() => {
+          notifyLibraryContentChanged();
+          setRevision((value) => value + 1);
+        }}
         onSelectTopicCluster={onSelectTopicCluster}
       />
     );
@@ -8059,6 +8087,10 @@ function ContentDetailPanel(
   const drawerReturnFocusRef = useRef<HTMLElement | null>(null);
   const [localMediaPlaying, setLocalMediaPlaying] = useState(false);
   const [localMediaErrorCode, setLocalMediaErrorCode] = useState<number | null>(null);
+  const [localMediaSeekTarget, setLocalMediaSeekTarget] = useState<{
+    seconds: number;
+    nonce: number;
+  } | null>(null);
   const openRefDrawer = useCallback((tab: ReaderDrawerTab, trigger?: HTMLElement | null) => {
     drawerReturnFocusRef.current =
       trigger ?? (document.activeElement instanceof HTMLElement ? document.activeElement : null);
@@ -8416,6 +8448,7 @@ function ContentDetailPanel(
               localMediaSrc={localMediaSrc}
               playing={localMediaPlaying}
               mediaErrorCode={localMediaErrorCode}
+              seekTarget={localMediaSeekTarget}
               onPlayStart={() => {
                 setLocalMediaErrorCode(null);
                 setLocalMediaPlaying(true);
@@ -8604,6 +8637,15 @@ function ContentDetailPanel(
           }
           ffmpegAvailable={wsCapabilities?.ffmpeg_available}
           visualAnalysis={readVideoVisualAnalysis(data.visual_analysis)}
+          onSeekSeconds={
+            isPlayableLocalVideo
+              ? (seconds) => {
+                  setLocalMediaErrorCode(null);
+                  setLocalMediaPlaying(true);
+                  setLocalMediaSeekTarget({ seconds, nonce: Date.now() });
+                }
+              : undefined
+          }
           onCompleted={() => {
             setRefresh(value => value + 1);
             onListChanged?.();
@@ -13256,7 +13298,11 @@ function Settings({
               ? "正在进行新手引导（模型配置后不会丢失进度）"
               : "Onboarding paused here so you can finish setup"}
           </span>
-          <a className="button button-primary button-small" href="#Home">
+          <a
+            className="button button-primary button-small"
+            href="#Home"
+            onClick={() => setOnboardingReturnStep(2)}
+          >
             {zhBanner ? "返回新手引导继续第 3 步 ›" : "Return to Onboarding ›"}
           </a>
         </div>
