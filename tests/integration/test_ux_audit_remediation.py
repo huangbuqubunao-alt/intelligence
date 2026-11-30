@@ -1091,3 +1091,176 @@ def test_r2_p1_05_server_side_cancel_prevents_qa_and_visual_persistence(
         kf_root = hub._project_root / ".workspace-ai" / "keyframes"
         leftover_jpgs = list(kf_root.rglob("*.jpg")) if kf_root.exists() else []
         assert leftover_jpgs == []
+
+
+def test_r2_p2_03_duplicate_upgrade_and_repeated_timed_subtitle_cues(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import subprocess
+
+    from youtube_intel.offline_transcription import media_tool
+
+    ffmpeg = media_tool("ffmpeg")
+    if ffmpeg is None or media_tool("ffprobe") is None:
+        pytest.skip("ffmpeg/ffprobe required for repeated cue / duplicate upgrade test")
+
+    # 1. Repeated identical cue text at 0.1s and 5.0s must both be preserved
+    srt_path = tmp_path / "repeat.srt"
+    srt_path.write_text(
+        "1\n00:00:00,100 --> 00:00:01,000\n重复测试句：当前画面保持不变。\n\n"
+        "2\n00:00:05,000 --> 00:00:06,000\n重复测试句：当前画面保持不变。\n",
+        encoding="utf-8",
+    )
+    mp4_path = tmp_path / "repeat-demo.mp4"
+    subprocess.run(
+        [
+            ffmpeg,
+            "-y",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=navy:s=320x240:d=7",
+            "-f",
+            "lavfi",
+            "-i",
+            "anullsrc=channel_layout=mono:sample_rate=16000",
+            "-i",
+            str(srt_path),
+            "-t",
+            "7",
+            "-map",
+            "0:v:0",
+            "-map",
+            "1:a:0",
+            "-map",
+            "2:s:0",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-c:s",
+            "mov_text",
+            "-metadata:s:s:0",
+            "language=zho",
+            str(mp4_path),
+        ],
+        check=True,
+    )
+
+    env = _build_env(tmp_path, monkeypatch)
+    repo = env["repo"]
+    provider = LocalContentProvider(repo, env["data_root"], now=lambda: NOW)
+    raw = mp4_path.read_bytes()
+
+    # Simulate legacy record stuck at TRANSCRIPTION_UNAVAILABLE before embedded-subtitle upgrade
+    res_first = provider.import_stream("repeat-demo.mp4", io.BytesIO(raw), len(raw))
+    assert res_first.status == "READY"
+    loaded = repo.get_verified_timed_transcript(video_id=res_first.content_id)
+    assert loaded is not None
+    assert len(loaded.cues) == 2
+    assert loaded.cues[0].start_ms <= 500
+    assert loaded.cues[1].start_ms >= 4800
+
+    # Downgrade status on a separate env/provider to TRANSCRIPTION_UNAVAILABLE (simulating pre-fix import),
+    # then re-upload same MP4 -> duplicate must upgrade in-place to READY!
+    env2 = _build_env(tmp_path / "upgrade_env", monkeypatch)
+    repo2 = env2["repo"]
+    provider2 = LocalContentProvider(repo2, env2["data_root"], now=lambda: NOW)
+    monkeypatch.setattr(
+        "youtube_intel.local_content.extract_embedded_subtitles",
+        lambda *_a, **_kw: None,
+    )
+    prior = provider2.import_stream("legacy-failed.mp4", io.BytesIO(raw), len(raw))
+    assert prior.status == "TRANSCRIPTION_UNAVAILABLE"
+
+    monkeypatch.undo()
+    # Re-apply only no-subtitle block restore; simply import without monkeypatch
+    from youtube_intel.local_content import (
+        extract_embedded_subtitles as _orig_extract,
+    )
+
+    monkeypatch.setattr(
+        "youtube_intel.local_content.extract_embedded_subtitles", _orig_extract
+    )
+    upgraded = provider2.import_stream("legacy-failed.mp4", io.BytesIO(raw), len(raw))
+    assert upgraded.duplicate is True
+    assert upgraded.status == "READY"
+    upgraded_tx = repo2.get_verified_timed_transcript(video_id=prior.content_id)
+    assert upgraded_tx is not None
+    assert len(upgraded_tx.cues) == 2
+
+
+def test_r2_p2_09_no_subtitle_visual_markdown_uses_honest_heading_and_labels(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import subprocess
+
+    from youtube_intel.offline_transcription import media_tool
+
+    ffmpeg = media_tool("ffmpeg")
+    if ffmpeg is None:
+        pytest.skip("ffmpeg required for no-subtitle visual export test")
+
+    mp4_path = tmp_path / "nosub-chart.mp4"
+    subprocess.run(
+        [
+            ffmpeg,
+            "-y",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=s=320x240:d=2",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            str(mp4_path),
+        ],
+        check=True,
+    )
+    env = _build_env(tmp_path, monkeypatch)
+    hub = env["hub"]
+    provider = LocalContentProvider(env["repo"], env["data_root"], now=lambda: NOW)
+    raw = mp4_path.read_bytes()
+    imp = provider.import_stream("nosub-chart.mp4", io.BytesIO(raw), len(raw))
+
+    def _vis_stub(*, image_paths: list[Path], **_kw: object):
+        return (
+            {
+                "visual_summary_zh": "仅基于关键画面识别，未包含字幕上下文。",
+                "visual_takeaways_zh": ["包含图表画面"],
+                "frames": [
+                    {
+                        "frame_index": 1,
+                        "frame_kind": "CHART",
+                        "has_visual_info": True,
+                        "title_zh": "无字幕图表帧",
+                        "visual_detail_zh": "显示清晰曲线图。",
+                        "transcript_fusion_zh": "右侧图例显示对照组数值。",
+                    }
+                    for _ in image_paths
+                ],
+            },
+            "ollama",
+            "qwen3.5:9b",
+        )
+
+    monkeypatch.setattr(hub, "_complete_vision_json", _vis_stub)
+    hub.analyze_video_keyframes(imp.content_id)
+    _, zip_bytes, _ = hub.build_video_visual_obsidian_zip(imp.content_id)
+    with zipfile.ZipFile(io.BytesIO(zip_bytes), "r") as zf:
+        mds = [zf.read(n).decode("utf-8") for n in zf.namelist() if n.endswith(".md")]
+        assert len(mds) == 1
+        md = mds[0]
+        assert "## 5. 关键画面视觉分析（无字幕）" in md
+        assert "**画面补充说明**" in md
+        assert "关键画面与字幕融合分析" not in md
+        assert "音画结合解读" not in md

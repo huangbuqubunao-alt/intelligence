@@ -488,4 +488,87 @@ describe("UX Audit Remediation (2026-11-30 Chrome User Trial)", () => {
       expect(videosFetchCount).toBeGreaterThan(beforeCount);
     });
   });
+
+  it("R2 P2-09: WorkspaceVisualKeyframePanel uses no-subtitle aria-label and supports Visual Cancel notification", async () => {
+    render(
+      <UiLanguageProvider>
+        <WorkspaceVisualKeyframePanel
+          videoId="vid-nosub-aria"
+          isLocalVideo={true}
+          ffmpegAvailable={true}
+          onCompleted={vi.fn()}
+          visualAnalysis={{
+            video_id: "vid-nosub-aria",
+            visual_summary_zh: "仅基于关键画面可见结构整理。",
+            visual_takeaways_zh: ["包含图表"],
+            frame_count: 1,
+            informative_frame_count: 1,
+            provider: "ollama",
+            model: "qwen3.5:9b",
+            updated_at: "2026-12-01T00:00:00Z",
+            frames: [
+              {
+                frame_index: 1,
+                frame_id: "f01-2000",
+                filename: "frame_01.jpg",
+                timestamp_ms: 2000,
+                timestamp_label: "00:02",
+                selection_reason: "SCENE_CHANGE",
+                frame_kind: "CHART",
+                has_visual_info: true,
+                title_zh: "无字幕图表",
+                visual_detail_zh: "包含温度曲线",
+                transcript_fusion_zh: "无字幕画面补充说明",
+                nearby_transcript: "",
+                image_available: true,
+                image_url: "/api/v1/workspace-ai/videos/vid-nosub-aria/keyframes/f01-2000",
+              },
+            ],
+          }}
+        />
+      </UiLanguageProvider>,
+    );
+    expect(screen.getByRole("region", { name: "关键画面视觉分析（无字幕）" })).toBeTruthy();
+
+    cleanup();
+    const cancelCalls: string[] = [];
+    let visReqId = "";
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((input: string, init?: RequestInit) => {
+        if (input.includes("/visual-analysis") && init?.method === "POST") {
+          const parsed = JSON.parse(String(init.body ?? "{}"));
+          visReqId = String(parsed.client_request_id ?? "");
+          return new Promise<Response>((_resolve, reject) => {
+            init?.signal?.addEventListener("abort", () => {
+              reject(new DOMException("Aborted", "AbortError"));
+            });
+          });
+        }
+        if (input.includes("/workspace-ai/requests/") && input.endsWith("/cancel")) {
+          cancelCalls.push(input);
+          return okJson({ cancelled: true });
+        }
+        return okJson({});
+      }),
+    );
+
+    render(
+      <UiLanguageProvider>
+        <WorkspaceVisualKeyframePanel
+          videoId="vid-cancel-vis"
+          isLocalVideo={true}
+          ffmpegAvailable={true}
+          onCompleted={vi.fn()}
+          visualAnalysis={null}
+        />
+      </UiLanguageProvider>,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "结合画面分析关键帧" }));
+    const cancelBtn = await screen.findByRole("button", { name: "取消" });
+    fireEvent.click(cancelBtn);
+    expect(await screen.findByText("已取消本次关键画面分析。")).toBeTruthy();
+    expect(visReqId).toMatch(/^vis-/);
+    expect(cancelCalls.some((u) => u.includes(visReqId))).toBe(true);
+  });
 });

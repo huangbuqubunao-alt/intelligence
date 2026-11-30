@@ -3107,16 +3107,28 @@ export function WorkspaceVisualKeyframePanel({
 
   const packHref = `/api/v1/workspace-ai/videos/${encodeURIComponent(videoId)}/visual-pack.zip`;
 
+  const panelAriaLabel = analysis
+    ? hasAnyTranscript
+      ? zh
+        ? "关键画面与字幕融合分析"
+        : "Visual Keyframe & Transcript Fusion"
+      : zh
+        ? "关键画面视觉分析（无字幕）"
+        : "Key Video Frames Visual Analysis (No transcript)"
+    : zh
+      ? "关键画面视觉分析"
+      : "Visual Keyframe Analysis";
+
   return (
     <section
       className="visual-keyframe-panel"
-      aria-label={zh ? "关键画面与字幕融合分析" : "Visual Keyframe & Transcript Fusion"}
+      aria-label={panelAriaLabel}
     >
       {!analysis ? (
         <div className="visual-keyframe-idle">
           <div className="visual-keyframe-idle-copy">
             <h3 className="visual-keyframe-heading">
-              {zh ? "关键画面与字幕融合分析" : "Key Video Frames & Transcript Fusion"}
+              {zh ? "关键画面视觉分析" : "Visual Keyframe Analysis"}
             </h3>
             <p className="visual-keyframe-subcopy">
               {ffmpegAvailable === false
@@ -3124,8 +3136,8 @@ export function WorkspaceVisualKeyframePanel({
                   ? "未检测到本机 ffmpeg，安装 ffmpeg 后即可按场景切换自动提取 PPT/架构图关键帧。"
                   : "Install ffmpeg to enable scene-change keyframe extraction."
                 : zh
-                  ? "仅针对当前视频按需抽帧并去重，结合原话字幕识别 PPT、图表与架构细节（零后台静默扣费）。"
-                  : "On-demand scene keyframe extraction fused with spoken transcript context (zero background spend)."}
+                  ? "仅针对当前视频按需抽帧并去重，识别 PPT、图表与架构细节；若视频已转写字幕则自动结合原话解读（零后台静默扣费）。"
+                  : "On-demand scene keyframe extraction for slides, charts, and diagrams; fuses transcript context when available (zero background spend)."}
             </p>
           </div>
           <div className="visual-keyframe-actions">

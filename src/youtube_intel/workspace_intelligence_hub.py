@@ -196,6 +196,7 @@ VALID_FRAME_KINDS = frozenset(
     {"SLIDE", "CHART", "CODE", "DEMO", "ARCHITECTURE", "SPEAKER", "OTHER"}
 )
 VISUAL_SECTION_HEADING = "## 5. 关键画面与字幕融合分析"
+VISUAL_SECTION_HEADING_NO_SUBTITLE = "## 5. 关键画面视觉分析（无字幕）"
 MAX_BACKUP_VISUAL_RAW_BYTES = 40 * 1024 * 1024
 MAX_BACKUP_EXPORT_JSON_BYTES = 64 * 1024 * 1024
 MAX_LLM_HTTP_RESPONSE_BYTES = 4 * 1024 * 1024
@@ -6939,7 +6940,20 @@ class WorkspaceIntelligenceHub:
             "SPEAKER": "讲者画面",
             "OTHER": "关键画面",
         }
-        lines: list[str] = [VISUAL_SECTION_HEADING, ""]
+        frames = [
+            f
+            for f in (visual_analysis.get("frames") or [])
+            if isinstance(f, Mapping)
+        ]
+        has_any_transcript = any(
+            bool(str(f.get("nearby_transcript") or "").strip()) for f in frames
+        )
+        heading = (
+            VISUAL_SECTION_HEADING
+            if has_any_transcript
+            else VISUAL_SECTION_HEADING_NO_SUBTITLE
+        )
+        lines: list[str] = [heading, ""]
         summary_zh = _clean_text(visual_analysis.get("visual_summary_zh"), max_len=900)
         if summary_zh:
             lines.extend([summary_zh, ""])
@@ -6950,11 +6964,6 @@ class WorkspaceIntelligenceHub:
                 if cleaned:
                     lines.append(f"- {cleaned}")
             lines.append("")
-        frames = [
-            f
-            for f in (visual_analysis.get("frames") or [])
-            if isinstance(f, Mapping)
-        ]
         informative = [f for f in frames if bool(f.get("has_visual_info", True))]
         display_frames = informative if informative else frames
         for frame in display_frames:
@@ -6967,6 +6976,7 @@ class WorkspaceIntelligenceHub:
             safe_asset_leaf = Path(asset_name).name if asset_name else ""
             detail_zh = _clean_text(frame.get("visual_detail_zh"), max_len=500)
             fusion_zh = _clean_text(frame.get("transcript_fusion_zh"), max_len=500)
+            frame_has_transcript = bool(str(frame.get("nearby_transcript") or "").strip())
             lines.append(f"### [{ts_label}] {title_zh}（{kind_label}）")
             if safe_asset_leaf:
                 if available_asset_names is None or safe_asset_leaf.lower() in available_asset_names:
@@ -6976,7 +6986,12 @@ class WorkspaceIntelligenceHub:
             if detail_zh:
                 lines.append(f"- **画面信息**：{detail_zh}")
             if fusion_zh:
-                lines.append(f"- **音画结合解读**：{fusion_zh}")
+                fusion_label = (
+                    "音画结合解读"
+                    if (has_any_transcript and frame_has_transcript)
+                    else "画面补充说明"
+                )
+                lines.append(f"- **{fusion_label}**：{fusion_zh}")
             lines.append("")
         return "\n".join(lines).rstrip() + "\n"
 
@@ -6988,11 +7003,15 @@ class WorkspaceIntelligenceHub:
         *,
         available_asset_names: set[str] | None = None,
     ) -> str:
-        marker = f"\n{VISUAL_SECTION_HEADING}\n"
         base = str(base_md or "")
-        idx = base.find(marker)
-        if idx == -1 and base.lstrip().startswith(VISUAL_SECTION_HEADING):
-            idx = 0
+        idx = -1
+        for heading in (VISUAL_SECTION_HEADING, VISUAL_SECTION_HEADING_NO_SUBTITLE):
+            marker = f"\n{heading}\n"
+            pos = base.find(marker)
+            if pos == -1 and base.lstrip().startswith(heading):
+                pos = 0
+            if pos != -1 and (idx == -1 or pos < idx):
+                idx = pos
         trimmed = base[:idx].rstrip() if idx != -1 else base.rstrip()
         section = cls._render_visual_obsidian_section(
             visual_analysis,
@@ -14064,10 +14083,7 @@ class WorkspaceIntelligenceHub:
 
     @staticmethod
     def _build_whisper_https_opener() -> urllib.request.OpenerDirector:
-        return urllib.request.build_opener(
-            urllib.request.ProxyHandler({}),
-            _StrictHttpsRedirectHandler(),
-        )
+        return urllib.request.build_opener(_StrictHttpsRedirectHandler())
 
     def _download_hf_repo_via_urllib(
         self,

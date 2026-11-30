@@ -377,7 +377,7 @@ def extract_embedded_subtitles(
                 continue
             if len(cue_text) > 2000:
                 cue_text = cue_text[:2000].strip()
-            if previous_text == cue_text and cues:
+            if previous_text == cue_text and cues and (start_ms - previous_end) <= 250:
                 continue
             cues.append(
                 TimedTranscriptCueWrite(
@@ -595,6 +595,7 @@ class LocalContentProvider(SourceContentPublisher):
         content_id = "local-" + digest
         now = self.now()
         existing = None
+        retry_embedded_info: tuple[str, str, float | None, str] | None = None
         with self.repository._connect() as connection:
             existing = connection.execute(
                 "SELECT * FROM content_source_snapshots WHERE content_id=?",
@@ -623,15 +624,62 @@ class LocalContentProvider(SourceContentPublisher):
                             if not return_saved_on_processing_failure:
                                 raise
                             return self._saved_processing_failure(content_id, True)
-                    return LocalImportResult(
-                        content_id, existing["filename"], existing["status"], True
-                    )
+                        return LocalImportResult(
+                            content_id, existing["filename"], existing["status"], True
+                        )
+                    if (
+                        existing["media_kind"] == "VIDEO"
+                        and existing["status"]
+                        in {"TRANSCRIPTION_UNAVAILABLE", "TRANSCRIPTION_FAILED"}
+                    ):
+                        raw_dur = existing["duration_seconds"]
+                        dur_val = float(raw_dur) if raw_dur is not None else None
+                        retry_embedded_info = (
+                            str(existing["filename"]),
+                            str(existing["format"]),
+                            dur_val,
+                            str(existing["status"]),
+                        )
+                    else:
+                        return LocalImportResult(
+                            content_id, existing["filename"], existing["status"], True
+                        )
                 # A crash before READY is retried from the same verified bytes.
                 name, extension, kind = (
                     existing["filename"],
                     existing["format"],
                     existing["media_kind"],
                 )
+        if retry_embedded_info is not None:
+            existing_filename, existing_ext, existing_duration, existing_status = retry_embedded_info
+            existing_rel = f"transcripts/local/{content_id}/source{existing_ext}"
+            existing_snapshot = self.data_root / existing_rel
+            if existing_duration is None and existing_snapshot.is_file():
+                existing_duration = probe_media(existing_snapshot, existing_ext)
+            if existing_duration is not None and existing_snapshot.is_file():
+                embedded = extract_embedded_subtitles(
+                    existing_snapshot,
+                    existing_ext,
+                    existing_duration,
+                )
+                if embedded is not None:
+                    embedded_text = "\n".join(c.text for c in embedded.cues)
+                    if len(embedded_text.encode("utf-8")) <= MAX_TEXT_BYTES:
+                        try:
+                            self.accept_transcript(content_id, embedded)
+                            return LocalImportResult(
+                                content_id, existing_filename, "READY", True
+                            )
+                        except Exception:
+                            if return_saved_on_processing_failure:
+                                return self._saved_processing_failure(content_id, True)
+                            raise
+            return LocalImportResult(
+                content_id,
+                existing_filename,
+                existing_status,
+                True,
+            )
         # Validate media before library admission. Orphan staging bytes have no authority.
         staged_relative = f"transcripts/local/{content_id}/source{extension}"
         self._check_backup_capacity(0 if existing is not None else staged.size)
