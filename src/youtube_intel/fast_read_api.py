@@ -2524,11 +2524,26 @@ class FastReadApiApplication:
                 )
             if route == "/api/v1/workspace-ai/backup" and method == "GET":
                 return HTTPStatus.OK, self._workspace_hub.export_backup_snapshot()
-            if route == "/api/v1/workspace-ai/obsidian-bundle" and method == "GET":
+            if route == "/api/v1/workspace-ai/obsidian-bundle" and method in {"GET", "POST"}:
                 q_params = parse_qs(query, keep_blank_values=False) if query else {}
                 req_scope = (q_params.get("scope") or ["must_watch"])[0]
+                personal_notes: dict[str, object] | None = None
+                if method == "POST" and body.strip():
+                    req_data = self._inner._body_with_limit(
+                        body, max_bytes=MAX_WORKSPACE_AI_BACKUP_BYTES
+                    )
+                    if isinstance(req_data, dict):
+                        if (
+                            isinstance(req_data.get("scope"), str)
+                            and str(req_data.get("scope")).strip()
+                        ):
+                            req_scope = str(req_data["scope"]).strip()
+                        raw_pn = req_data.get("personal_notes")
+                        if isinstance(raw_pn, dict):
+                            personal_notes = raw_pn
                 return HTTPStatus.OK, self._workspace_hub.export_obsidian_vault_bundle(
-                    scope=req_scope
+                    scope=req_scope,
+                    personal_notes=personal_notes,
                 )
             if route == "/api/v1/workspace-ai/restore" and method == "POST":
                 data = self._inner._body_with_limit(

@@ -12425,8 +12425,64 @@ class WorkspaceIntelligenceHub:
     # Round 5: Portable Zero-Secret Obsidian Vault Pack (.zip) Export
     # ------------------------------------------------------------------
 
+    @staticmethod
+    def _normalize_export_personal_notes(
+        personal_notes: Mapping[str, object] | None,
+    ) -> dict[str, dict[str, object]]:
+        if not isinstance(personal_notes, Mapping):
+            return {}
+        normalized: dict[str, dict[str, object]] = {}
+        for raw_vid, raw_entry in personal_notes.items():
+            if len(normalized) >= 10_000:
+                break
+            vid = str(raw_vid or "").strip()
+            if not vid or len(vid) > 256 or not isinstance(raw_entry, Mapping):
+                continue
+            raw_text = raw_entry.get("text")
+            text = str(raw_text if raw_text is not None else "")
+            if len(text) > 512_000:
+                text = text[:512_000]
+            raw_tags = raw_entry.get("tags")
+            tags: list[str] = []
+            if isinstance(raw_tags, Sequence) and not isinstance(raw_tags, (str, bytes)):
+                for raw_tag in raw_tags:
+                    t = str(raw_tag or "").strip()[:64]
+                    if t and t not in tags:
+                        tags.append(t)
+                    if len(tags) >= 20:
+                        break
+            if not text.strip() and not tags:
+                continue
+            updated_at = str(raw_entry.get("updatedAt") or raw_entry.get("updated_at") or "").strip()[:64]
+            normalized[vid] = {
+                "text": text.strip(),
+                "tags": tags,
+                "updatedAt": updated_at,
+            }
+        return normalized
+
+    @staticmethod
+    def _render_personal_note_block(entry: Mapping[str, object]) -> str:
+        lines: list[str] = ["## 我的思考与批注", ""]
+        tags = entry.get("tags")
+        if isinstance(tags, list) and tags:
+            tag_pills = " ".join(f"`#{str(t)}`" for t in tags)
+            lines.append(f"- **个人标签**：{tag_pills}")
+        updated_at = str(entry.get("updatedAt") or "").strip()
+        if updated_at:
+            lines.append(f"- **修订时间**：`{updated_at}`")
+        if len(lines) > 2:
+            lines.append("")
+        body = str(entry.get("text") or "").strip()
+        if body:
+            lines.append(body)
+        return "\n".join(lines).rstrip()
+
     def build_obsidian_vault_zip(
-        self, *, scope: str = "must_watch"
+        self,
+        *,
+        scope: str = "must_watch",
+        personal_notes: Mapping[str, object] | None = None,
     ) -> tuple[str, bytes, dict[str, int], str]:
         clean_scope = (scope or "must_watch").strip().lower()
         if clean_scope not in {"must_watch", "all", "starred"}:
@@ -12643,6 +12699,9 @@ class WorkspaceIntelligenceHub:
             )
 
         visual_map = self._get_all_visual_analyses_map()
+        normalized_notes = self._normalize_export_personal_notes(personal_notes)
+        covered_note_vids: set[str] = set()
+        personal_notes_count = 0
         binary_entries: list[tuple[str, bytes]] = []
         packed_assets_lower: set[str] = set()
 
@@ -12679,6 +12738,11 @@ class WorkspaceIntelligenceHub:
                     v_visual,
                     available_asset_names=vid_packed_names_lower,
                 ).strip()
+            p_note = normalized_notes.get(vid)
+            if p_note is not None:
+                covered_note_vids.add(vid)
+                personal_notes_count += 1
+                v_md = f"{v_md}\n\n{self._render_personal_note_block(p_note)}".strip()
             v_obj = videos_by_id.get(vid)
             v_title = (v_obj.title if v_obj is not None else None) or vid
             v_channel = (
@@ -12705,6 +12769,42 @@ class WorkspaceIntelligenceHub:
             pin_prefix = "**[置顶]** " if bool(q_item.get("pinned", False)) else ""
             qa_links.append(f"- {pin_prefix}[[{q_stem}]] — {q_item['question']}")
 
+        personal_note_links: list[str] = []
+        for vid, p_note in normalized_notes.items():
+            if vid in covered_note_vids:
+                continue
+            v_obj = videos_by_id.get(vid)
+            v_title = (v_obj.title if v_obj is not None else None) or vid
+            v_channel = (
+                (v_obj.channel_name or v_obj.provider)
+                if v_obj is not None
+                else "Local"
+            )
+            tags_yaml = (
+                "\n".join(f"  - {_yaml_quoted(str(t))}" for t in p_note["tags"])
+                if isinstance(p_note.get("tags"), list) and p_note["tags"]
+                else "  - youtube-intel/personal-note"
+            )
+            standalone_md = "\n".join(
+                [
+                    "---",
+                    f"title: {_yaml_quoted(v_title)}",
+                    f"video_id: {_yaml_quoted(vid)}",
+                    f"source: {_yaml_quoted(v_channel)}",
+                    "tags:",
+                    tags_yaml,
+                    "---",
+                    "",
+                    f"# {v_title}",
+                    "",
+                    self._render_personal_note_block(p_note),
+                ]
+            ).rstrip() + "\n"
+            p_path, p_stem = _alloc("05-个人批注与待办", v_title, vid)
+            files_to_write.append((p_path, standalone_md))
+            personal_notes_count += 1
+            personal_note_links.append(f"- [[{p_stem}]] (`{v_channel}`)")
+
         scope_label_map = {
             "must_watch": "必看精选干货",
             "all": "全部深度内容",
@@ -12723,7 +12823,8 @@ class WorkspaceIntelligenceHub:
             "",
             f"> **导出范围**：{scope_label_map[clean_scope]} · **导出时间**：`{exported_at}`",
             f"> **资产统计**：`{len(weekly_links)}` 份情报周报 · `{len(topic_links)}` 个专题演化 MOC · "
-            f"`{len(video_links)}` 篇视频深度笔记 · `{len(qa_links)}` 条跨视频深度问答",
+            f"`{len(video_links)}` 篇视频深度笔记 · `{len(qa_links)}` 条跨视频深度问答 · "
+            f"`{personal_notes_count}` 份个人批注与待办",
             "",
         ]
         if topic_links:
@@ -12734,6 +12835,8 @@ class WorkspaceIntelligenceHub:
             index_lines.extend(["## 3. 精选深度视频笔记", *video_links, ""])
         if qa_links:
             index_lines.extend(["## 4. 跨视频深度问答沉淀", *qa_links, ""])
+        if personal_note_links:
+            index_lines.extend(["## 5. 独立个人批注与待办（未提炼资料）", *personal_note_links, ""])
         index_markdown = "\n".join(index_lines).rstrip() + "\n"
 
         all_entries = [("00-AI情报知识库总览 Index.md", index_markdown), *files_to_write]
@@ -12758,16 +12861,21 @@ class WorkspaceIntelligenceHub:
             "videos": len(video_links),
             "video_notes": len(video_links),
             "research_sessions": len(qa_links),
+            "personal_notes": personal_notes_count,
             "visual_assets": len(binary_entries),
         }
         filename = f"obsidian-ai-vault-{clean_scope}-{date_stamp}.zip"
         return filename, buf.getvalue(), counts, index_markdown
 
     def export_obsidian_vault_bundle(
-        self, *, scope: str = "must_watch"
+        self,
+        *,
+        scope: str = "must_watch",
+        personal_notes: Mapping[str, object] | None = None,
     ) -> dict[str, object]:
         filename, zip_bytes, counts, index_markdown = self.build_obsidian_vault_zip(
-            scope=scope
+            scope=scope,
+            personal_notes=personal_notes,
         )
         return {
             "filename": filename,

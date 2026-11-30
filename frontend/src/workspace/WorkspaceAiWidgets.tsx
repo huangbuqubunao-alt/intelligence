@@ -1310,12 +1310,16 @@ export function downloadBase64ZipArchive(filename: string, archiveBase64: string
 export async function exportObsidianVaultBundle(
   scope: ObsidianBundleScope = "must_watch",
 ): Promise<ObsidianVaultBundleResult> {
+  const personalNotes = readAllPersonalNotes();
   const res = await api<{
     filename?: unknown;
     scope?: unknown;
     counts?: unknown;
     archive_base64?: unknown;
-  }>(`/workspace-ai/obsidian-bundle?scope=${encodeURIComponent(scope)}`);
+  }>(`/workspace-ai/obsidian-bundle?scope=${encodeURIComponent(scope)}`, {
+    method: "POST",
+    body: JSON.stringify({ scope, personal_notes: personalNotes }),
+  });
   const counts = isRec(res.counts) ? res.counts : {};
   const totalFiles = typeof counts.total_files === "number" ? counts.total_files : 0;
   const videoNotes = typeof counts.video_notes === "number" ? counts.video_notes : 0;
