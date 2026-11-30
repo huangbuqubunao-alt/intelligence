@@ -93,3 +93,228 @@ def test_p1_03_obsidian_bundle_includes_personal_notes_and_todos(
         assert "`#测温`" in distilled_content
         assert "- [ ] 校准传感器" in standalone_content
         assert "`#仪器`" in standalone_content
+
+
+def test_p1_02_whisper_download_stdlib_fallback_without_huggingface_hub(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import builtins
+    import importlib
+    import json
+    import urllib.request
+
+    env = _build_env(tmp_path, monkeypatch)
+    hub = env["hub"]
+
+    real_import = builtins.__import__
+
+    def _blocking_import(name: str, *args: object, **kwargs: object):
+        if name == "huggingface_hub" or name.startswith("huggingface_hub."):
+            raise ModuleNotFoundError("No module named 'huggingface_hub'")
+        return real_import(name, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(builtins, "__import__", _blocking_import)
+
+    class _FakeResp:
+        def __init__(self, body: bytes, url: str) -> None:
+            self._buf = io.BytesIO(body)
+            self._url = url
+
+        def read(self, n: int = -1) -> bytes:
+            return self._buf.read(n)
+
+        def geturl(self) -> str:
+            return self._url
+
+        def __enter__(self) -> _FakeResp:
+            return self
+
+        def __exit__(self, *_a: object) -> None:
+            return None
+
+    requests_seen: list[str] = []
+
+    def _fake_urlopen(req: object, timeout: float = 30.0) -> _FakeResp:
+        del timeout
+        url = req.full_url if hasattr(req, "full_url") else str(req)  # type: ignore[union-attr]
+        requests_seen.append(url)
+        if url.endswith("/api/models/mlx-community/whisper-small-mlx"):
+            payload = {
+                "siblings": [
+                    {"rfilename": "config.json"},
+                    {"rfilename": "weights.safetensors"},
+                    {"rfilename": "../escape.txt"},
+                ]
+            }
+            return _FakeResp(json.dumps(payload).encode("utf-8"), url)
+        if url.endswith("/resolve/main/config.json"):
+            return _FakeResp(b'{"model_type":"whisper"}', url)
+        if url.endswith("/resolve/main/weights.safetensors"):
+            return _FakeResp(b"SAFETENSORS_STUB", url)
+        raise AssertionError(f"Unexpected URL: {url}")
+
+    monkeypatch.setattr(urllib.request, "urlopen", _fake_urlopen)
+    events: list[dict[str, object]] = []
+    out_dir = hub._default_whisper_download(
+        "mlx-community/whisper-small-mlx",
+        "small-mlx",
+        "cn_mirror",
+        events.append,
+    )
+    assert out_dir.is_dir()
+    assert (out_dir / "config.json").read_bytes() == b'{"model_type":"whisper"}'
+    assert (out_dir / "weights.safetensors").read_bytes() == b"SAFETENSORS_STUB"
+    assert not (out_dir.parent / "escape.txt").exists()
+    assert any(u.startswith("https://hf-mirror.com/") for u in requests_seen)
+    assert importlib.import_module("json") is json
+
+
+def test_p1_02_preflight_honest_asr_reporting(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import importlib.util
+
+    from youtube_intel.workspace_launcher import (
+        LocalWorkspaceRuntime,
+        WorkspacePreflight,
+        collect_workspace_preflight,
+        format_startup_banner,
+    )
+
+    real_find_spec = importlib.util.find_spec
+
+    def _fake_find_spec(name: str, package: str | None = None):
+        if name == "mlx_whisper":
+            return None
+        return real_find_spec(name, package)
+
+    monkeypatch.setattr(importlib.util, "find_spec", _fake_find_spec)
+    web_dir = tmp_path / "dist"
+    web_dir.mkdir(parents=True)
+    (web_dir / "index.html").write_text("<html></html>", encoding="utf-8")
+
+    pf = collect_workspace_preflight(
+        tmp_path,
+        web_dir=web_dir,
+        ollama_probe=lambda _url: (True, ("qwen3.5:9b", "gemma3:4b")),
+        ollama_vision_probe=lambda _url, m: m == "gemma3:4b",
+    )
+    assert pf.asr_engine_available is False
+    forced_pf = WorkspacePreflight(
+        platform_supported=True,
+        frontend_ready=True,
+        ollama_reachable=True,
+        ollama_models=("qwen3.5:9b", "gemma3:4b"),
+        yt_dlp_available=True,
+        ffmpeg_available=True,
+        web_dir=web_dir,
+        ollama_vision_ready=True,
+        ollama_vision_models=("gemma3:4b",),
+        asr_engine_available=pf.asr_engine_available,
+        asr_engine_label=pf.asr_engine_label,
+    )
+    fake_runtime = LocalWorkspaceRuntime(  # type: ignore[arg-type]
+        project_root=tmp_path,
+        workspace_root=tmp_path / ".var",
+        database=tmp_path / ".var" / "state.sqlite3",
+        data_root=tmp_path / ".var" / "data",
+        vault_root=tmp_path / ".var" / "vault",
+        web_dir=web_dir,
+        settings_path=tmp_path / "settings.json",
+        channels_path=tmp_path / "channels.json",
+        config=None,  # type: ignore[arg-type]
+        preflight=forced_pf,
+        composition=None,  # type: ignore[arg-type]
+        hub=None,  # type: ignore[arg-type]
+        fast_app=None,  # type: ignore[arg-type]
+    )
+    banner = format_startup_banner(
+        fake_runtime, port=18899, serve_web=True, check_only=True
+    )
+    assert "[ALL READY]" not in banner
+    assert "transcription & frame extraction ready" not in banner
+    assert "[READY WITH WARNINGS]" in banner
+    assert "Speech ASR" in banner
+
+
+def test_p2_03_embedded_mp4_subtitles_extracted_without_whisper(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import subprocess
+
+    from youtube_intel.offline_transcription import media_tool
+
+    ffmpeg = media_tool("ffmpeg")
+    if ffmpeg is None or media_tool("ffprobe") is None:
+        pytest.skip("ffmpeg/ffprobe required for mov_text mux test")
+
+    srt_path = tmp_path / "captions.srt"
+    srt_path.write_text(
+        "1\n00:00:00,000 --> 00:00:01,500\n第一段嵌入式字幕：树荫测温 24°C。\n\n"
+        "2\n00:00:01,600 --> 00:00:02,800\n第二段嵌入式字幕：日照测温 32°C。\n",
+        encoding="utf-8",
+    )
+    mp4_path = tmp_path / "captioned-demo.mp4"
+    subprocess.run(
+        [
+            ffmpeg,
+            "-y",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=blue:s=320x240:d=3",
+            "-f",
+            "lavfi",
+            "-i",
+            "anullsrc=channel_layout=mono:sample_rate=16000",
+            "-i",
+            str(srt_path),
+            "-t",
+            "3",
+            "-map",
+            "0:v:0",
+            "-map",
+            "1:a:0",
+            "-map",
+            "2:s:0",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-c:s",
+            "mov_text",
+            "-metadata:s:s:0",
+            "language=zho",
+            str(mp4_path),
+        ],
+        check=True,
+    )
+
+    class _ExplodingTranscriber:
+        def transcribe(self, *_a: object, **_kw: object):
+            raise AssertionError("Whisper transcriber must not run when mov_text subtitles exist")
+
+    env = _build_env(tmp_path, monkeypatch)
+    repo = env["repo"]
+    data_root = env["data_root"]
+    provider = LocalContentProvider(
+        repo,
+        data_root,
+        transcriber=_ExplodingTranscriber(),
+        now=lambda: NOW,
+    )
+    raw = mp4_path.read_bytes()
+    result = provider.import_stream("captioned-demo.mp4", io.BytesIO(raw), len(raw))
+    assert result.status == "READY"
+    loaded = repo.get_verified_timed_transcript(video_id=result.content_id)
+    assert loaded is not None
+    assert len(loaded.cues) == 2
+    assert "树荫测温 24°C" in loaded.cues[0].text
+    assert "日照测温 32°C" in loaded.cues[1].text

@@ -6,6 +6,7 @@ import errno
 import json
 import math
 import os
+import re
 import stat
 import subprocess
 import threading
@@ -40,6 +41,7 @@ from youtube_intel.state import (
     SourceSubscriptionRecord,
     SQLiteStateRepository,
     StorageRoot,
+    TimedTranscriptCueWrite,
     format_utc_datetime,
 )
 
@@ -212,6 +214,188 @@ def probe_media(path: Path, extension: str) -> float:
         raise
     except (subprocess.SubprocessError, OSError, ValueError, KeyError, TypeError):
         raise LocalImportError("LOCAL_INVALID_MEDIA") from None
+
+
+_TEXT_SUBTITLE_CODECS = frozenset(
+    {"mov_text", "subrip", "srt", "ass", "ssa", "webvtt", "text"}
+)
+_VTT_TIME_LINE_RE = re.compile(
+    r"^\s*((?:\d+:)?\d{2}:\d{2}\.\d{3})\s*-->\s*((?:\d+:)?\d{2}:\d{2}\.\d{3})(?:\s+.*)?$"
+)
+
+
+def _parse_vtt_timestamp_ms(value: str) -> int:
+    parts = value.strip().split(":")
+    if len(parts) == 2:
+        hours = 0
+        minutes_s, sec_ms_s = parts
+    elif len(parts) == 3:
+        hours_s, minutes_s, sec_ms_s = parts
+        hours = int(hours_s)
+    else:
+        raise ValueError("invalid timestamp")
+    minutes = int(minutes_s)
+    sec_s, ms_s = sec_ms_s.split(".", 1)
+    seconds = int(sec_s)
+    millis = int(ms_s)
+    if minutes < 0 or seconds < 0 or millis < 0:
+        raise ValueError("negative timestamp")
+    return ((hours * 3600) + (minutes * 60) + seconds) * 1000 + millis
+
+
+def extract_embedded_subtitles(
+    path: Path, extension: str, duration: float
+) -> MediaTranscript | None:
+    """Extract text-based embedded subtitles (e.g. mov_text/srt) from local video via ffmpeg."""
+    if FORMATS.get(extension) != "VIDEO" or not math.isfinite(duration) or duration <= 0:
+        return None
+    from youtube_intel.offline_transcription import media_tool, run_bounded
+
+    ffprobe = media_tool("ffprobe")
+    ffmpeg = media_tool("ffmpeg")
+    if ffprobe is None or ffmpeg is None:
+        return None
+    try:
+        with open_managed(path.parent, path.name, maximum=MAX_MEDIA_BYTES) as source:
+            probe_raw = run_bounded(
+                [
+                    ffprobe,
+                    "-v",
+                    "error",
+                    "-protocol_whitelist",
+                    "file,pipe",
+                    "-max_alloc",
+                    "16777216",
+                    "-analyzeduration",
+                    "3000000",
+                    "-probesize",
+                    "5000000",
+                    "-enable_drefs",
+                    "0",
+                    "-use_absolute_path",
+                    "0",
+                    "-select_streams",
+                    "s",
+                    "-show_entries",
+                    "stream=index,codec_name,codec_type:stream_tags=language",
+                    "-of",
+                    "json",
+                    "-f",
+                    "mov",
+                    f"/dev/fd/{source.fileno()}",
+                ],
+                timeout=20,
+                maximum=65536,
+                pass_fds=(source.fileno(),),
+            )
+        probe_payload = json.loads(probe_raw)
+        selected_stream: dict[str, object] | None = None
+        for stream in probe_payload.get("streams") or []:
+            if not isinstance(stream, dict):
+                continue
+            codec = str(stream.get("codec_name") or "").strip().lower()
+            index = stream.get("index")
+            if codec in _TEXT_SUBTITLE_CODECS and type(index) is int and index >= 0:
+                selected_stream = stream
+                break
+        if selected_stream is None:
+            return None
+        stream_index = int(selected_stream["index"])  # type: ignore[arg-type]
+        tags = selected_stream.get("tags")
+        raw_lang = (
+            str(tags.get("language") or "").strip() if isinstance(tags, dict) else ""
+        )
+        language = raw_lang[:64] if raw_lang and len(raw_lang) <= 64 else "und"
+
+        with open_managed(path.parent, path.name, maximum=MAX_MEDIA_BYTES) as source:
+            vtt_bytes = run_bounded(
+                [
+                    ffmpeg,
+                    "-nostdin",
+                    "-v",
+                    "error",
+                    "-protocol_whitelist",
+                    "file,pipe",
+                    "-max_alloc",
+                    "16777216",
+                    "-threads",
+                    "1",
+                    "-enable_drefs",
+                    "0",
+                    "-use_absolute_path",
+                    "0",
+                    "-f",
+                    "mov",
+                    "-i",
+                    f"/dev/fd/{source.fileno()}",
+                    "-map",
+                    f"0:{stream_index}",
+                    "-f",
+                    "webvtt",
+                    "pipe:1",
+                ],
+                timeout=30,
+                maximum=MAX_TEXT_BYTES,
+                pass_fds=(source.fileno(),),
+            )
+        vtt_text = decode_text(vtt_bytes).replace("\r\n", "\n").replace("\r", "\n")
+        blocks = re.split(r"\n{2,}", vtt_text.strip())
+        cues: list[TimedTranscriptCueWrite] = []
+        previous_end = 0
+        max_end_ms = int(duration * 1000) + 1000
+        previous_text: str | None = None
+        for block in blocks:
+            lines = [line.strip() for line in block.splitlines() if line.strip()]
+            if not lines:
+                continue
+            head = lines[0]
+            if head.startswith(("WEBVTT", "NOTE", "STYLE", "REGION")):
+                continue
+            ts_index = 0
+            match = _VTT_TIME_LINE_RE.fullmatch(lines[0])
+            if match is None and len(lines) >= 2:
+                ts_index = 1
+                match = _VTT_TIME_LINE_RE.fullmatch(lines[1])
+            if match is None or ts_index + 1 >= len(lines):
+                continue
+            start_ms = _parse_vtt_timestamp_ms(match.group(1))
+            end_ms = _parse_vtt_timestamp_ms(match.group(2))
+            if start_ms < previous_end:
+                start_ms = previous_end
+            if end_ms > max_end_ms:
+                end_ms = max_end_ms
+            if end_ms <= start_ms:
+                continue
+            cleaned_lines = [
+                re.sub(r"<[^>]+>", "", ln).strip() for ln in lines[ts_index + 1 :]
+            ]
+            cue_text = " ".join(ln for ln in cleaned_lines if ln).strip()
+            if not cue_text:
+                continue
+            if len(cue_text) > 2000:
+                cue_text = cue_text[:2000].strip()
+            if previous_text == cue_text and cues:
+                continue
+            cues.append(
+                TimedTranscriptCueWrite(
+                    start_ms=start_ms, end_ms=end_ms, text=cue_text
+                )
+            )
+            previous_end = end_ms
+            previous_text = cue_text
+            if len(cues) >= 8192:
+                break
+        if not cues:
+            return None
+        transcript = MediaTranscript(
+            language=language,
+            cues=tuple(cues),
+            provenance="embedded-subtitle",
+        )
+        validate_media_transcript(transcript, duration)
+        return transcript
+    except Exception:  # noqa: BLE001
+        return None
 
 
 def selected_file_bytes(
@@ -513,7 +697,19 @@ class LocalContentProvider(SourceContentPublisher):
         language = "und"
         if kind != "TEXT":
             status = "TRANSCRIPTION_UNAVAILABLE"
-            if self.transcriber is not None and duration is not None:
+            if kind == "VIDEO" and duration is not None:
+                embedded = extract_embedded_subtitles(
+                    self.data_root / staged_relative,
+                    extension,
+                    duration,
+                )
+                if embedded is not None:
+                    text = "\n".join(c.text for c in embedded.cues)
+                    if len(text.encode("utf-8")) <= MAX_TEXT_BYTES:
+                        transcript = embedded
+                        language = embedded.language
+                        status = "READY"
+            if transcript is None and self.transcriber is not None and duration is not None:
                 try:
                     transcript = self.transcriber.transcribe(
                         self.data_root / staged_relative, duration_seconds=duration

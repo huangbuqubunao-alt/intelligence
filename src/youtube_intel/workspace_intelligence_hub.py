@@ -13125,6 +13125,104 @@ class WorkspaceIntelligenceHub:
         thread.start()
         return snapshot
 
+    def _download_hf_repo_via_urllib(
+        self,
+        *,
+        endpoint: str,
+        model_id: str,
+        staging_dir: Path,
+        report: Callable[[dict[str, object]], None],
+    ) -> None:
+        if endpoint not in {"https://hf-mirror.com", "https://huggingface.co"}:
+            raise ValueError("Unsupported Whisper model endpoint")
+        if re.fullmatch(r"[A-Za-z0-9._-]+/[A-Za-z0-9._-]+", model_id) is None:
+            raise ValueError("Invalid Whisper model repository id")
+
+        meta_url = f"{endpoint}/api/models/{model_id}"
+        meta_req = urllib.request.Request(
+            meta_url,
+            method="GET",
+            headers={
+                "Accept": "application/json",
+                "User-Agent": "youtube-intel-workspace/1.0",
+            },
+        )
+        with urllib.request.urlopen(meta_req, timeout=30.0) as meta_resp:
+            raw_meta = meta_resp.read(4 * 1024 * 1024 + 1)
+        if len(raw_meta) > 4 * 1024 * 1024:
+            raise RuntimeError("模型元数据超出安全大小限制。")
+        meta_payload = json.loads(raw_meta.decode("utf-8"))
+        siblings = meta_payload.get("siblings") if isinstance(meta_payload, Mapping) else None
+        if not isinstance(siblings, list):
+            raise RuntimeError("模型仓库文件清单格式无效。")
+
+        repo_files = [
+            str(entry.get("rfilename"))
+            for entry in siblings
+            if isinstance(entry, Mapping)
+            and isinstance(entry.get("rfilename"), str)
+            and _SAFE_HF_REPO_FILE_RE.fullmatch(entry["rfilename"]) is not None
+            and ".." not in entry["rfilename"].split("/")
+        ]
+        selected = [
+            name
+            for name in repo_files
+            if name == "config.json"
+            or name.endswith((".safetensors", ".npz", ".json", ".tiktoken", ".txt"))
+        ]
+        if "config.json" not in selected or not any(
+            name.endswith((".safetensors", ".npz")) for name in selected
+        ):
+            raise RuntimeError("模型仓库缺少必要的权重或配置文件。")
+
+        staging_root = staging_dir.resolve()
+        total_files = len(selected)
+        max_file_bytes = 2 * 1024 * 1024 * 1024
+        report({"total_files": total_files, "completed_files": 0, "percent": 2})
+
+        for idx, filename in enumerate(selected, start=1):
+            dest = (staging_root / filename).resolve()
+            if not dest.is_relative_to(staging_root) or dest == staging_root:
+                raise ValueError("Unsafe repository file path")
+            dest.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            report(
+                {
+                    "current_file": filename,
+                    "completed_files": idx - 1,
+                    "total_files": total_files,
+                    "percent": min(95, max(2, round(((idx - 1) * 95) / total_files))),
+                }
+            )
+            file_url = f"{endpoint}/{model_id}/resolve/main/{quote(filename, safe='/')}"
+            file_req = urllib.request.Request(
+                file_url,
+                method="GET",
+                headers={"User-Agent": "youtube-intel-workspace/1.0"},
+            )
+            part_path = dest.parent / f".{dest.name}.{uuid.uuid4().hex[:8]}.part"
+            written = 0
+            try:
+                with urllib.request.urlopen(file_req, timeout=120.0) as file_resp:
+                    actual_url = getattr(file_resp, "geturl", lambda: file_url)()
+                    if isinstance(actual_url, str) and actual_url:
+                        parsed_actual = urlparse(actual_url)
+                        if parsed_actual.scheme and parsed_actual.scheme.lower() != "https":
+                            raise RuntimeError("拒绝非 HTTPS 重定向。")
+                    with part_path.open("wb") as handle:
+                        while True:
+                            chunk = file_resp.read(64 * 1024)
+                            if not chunk:
+                                break
+                            written += len(chunk)
+                            if written > max_file_bytes:
+                                raise RuntimeError("模型权重文件超出允许上限。")
+                            handle.write(chunk)
+                os.chmod(part_path, 0o600)
+                os.replace(part_path, dest)
+            except Exception:
+                part_path.unlink(missing_ok=True)
+                raise
+
     def _default_whisper_download(
         self,
         model_id: str,
@@ -13132,10 +13230,16 @@ class WorkspaceIntelligenceHub:
         mirror: str,
         report: Callable[[dict[str, object]], None],
     ) -> Path:
-        from huggingface_hub import (  # type: ignore[import-not-found]
-            HfApi,
-            hf_hub_download,
-        )
+        use_hf_hub = True
+        try:
+            from huggingface_hub import (  # type: ignore[import-not-found]
+                HfApi,
+                hf_hub_download,
+            )
+        except ModuleNotFoundError:
+            HfApi = None  # type: ignore[assignment]
+            hf_hub_download = None  # type: ignore[assignment]
+            use_hf_hub = False
 
         endpoints = _WHISPER_MIRROR_ORDER[mirror]
         models_root = self._project_root / ".local-transcription" / "models"
@@ -13148,42 +13252,50 @@ class WorkspaceIntelligenceHub:
             staging_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
             report({"mirror_used": endpoint, "current_file": f"连接 {endpoint}…"})
             try:
-                api = HfApi(endpoint=endpoint)
-                repo_files = [
-                    str(name)
-                    for name in api.list_repo_files(repo_id=model_id, repo_type="model")
-                    if isinstance(name, str)
-                    and _SAFE_HF_REPO_FILE_RE.fullmatch(name) is not None
-                    and ".." not in name.split("/")
-                ]
-                selected = [
-                    name
-                    for name in repo_files
-                    if name == "config.json"
-                    or name.endswith((".safetensors", ".npz", ".json", ".tiktoken", ".txt"))
-                ]
-                if "config.json" not in selected or not any(
-                    name.endswith((".safetensors", ".npz")) for name in selected
-                ):
-                    raise RuntimeError("模型仓库缺少必要的权重或配置文件。")
-                total_files = len(selected)
-                report({"total_files": total_files, "completed_files": 0, "percent": 2})
-                for idx, filename in enumerate(selected, start=1):
-                    report(
-                        {
-                            "current_file": filename,
-                            "completed_files": idx - 1,
-                            "total_files": total_files,
-                            "percent": min(95, max(2, round(((idx - 1) * 95) / total_files))),
-                        }
-                    )
-                    hf_hub_download(
-                        repo_id=model_id,
-                        filename=filename,
-                        repo_type="model",
-                        local_dir=str(staging_dir),
-                        local_files_only=False,
+                if use_hf_hub and HfApi is not None and hf_hub_download is not None:
+                    api = HfApi(endpoint=endpoint)
+                    repo_files = [
+                        str(name)
+                        for name in api.list_repo_files(repo_id=model_id, repo_type="model")
+                        if isinstance(name, str)
+                        and _SAFE_HF_REPO_FILE_RE.fullmatch(name) is not None
+                        and ".." not in name.split("/")
+                    ]
+                    selected = [
+                        name
+                        for name in repo_files
+                        if name == "config.json"
+                        or name.endswith((".safetensors", ".npz", ".json", ".tiktoken", ".txt"))
+                    ]
+                    if "config.json" not in selected or not any(
+                        name.endswith((".safetensors", ".npz")) for name in selected
+                    ):
+                        raise RuntimeError("模型仓库缺少必要的权重或配置文件。")
+                    total_files = len(selected)
+                    report({"total_files": total_files, "completed_files": 0, "percent": 2})
+                    for idx, filename in enumerate(selected, start=1):
+                        report(
+                            {
+                                "current_file": filename,
+                                "completed_files": idx - 1,
+                                "total_files": total_files,
+                                "percent": min(95, max(2, round(((idx - 1) * 95) / total_files))),
+                            }
+                        )
+                        hf_hub_download(
+                            repo_id=model_id,
+                            filename=filename,
+                            repo_type="model",
+                            local_dir=str(staging_dir),
+                            local_files_only=False,
+                            endpoint=endpoint,
+                        )
+                else:
+                    self._download_hf_repo_via_urllib(
                         endpoint=endpoint,
+                        model_id=model_id,
+                        staging_dir=staging_dir,
+                        report=report,
                     )
                 report({"state": "verifying", "current_file": "校验模型权重…", "percent": 98})
                 if target_dir.exists():
