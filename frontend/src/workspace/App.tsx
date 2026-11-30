@@ -13366,6 +13366,10 @@ function Settings({
         const wsAi = liveWorkspaceAi ?? initialWsAi;
         const hasWorkspaceAi = Boolean(initialWsAi);
         const transcriberReadyFlag = wsAi?.local_mlx_Whisper_ready;
+        const whisperRuntimeMissing =
+          transcriberReadyFlag === false &&
+          wsAi?.whisper_weights_ready === true &&
+          wsAi?.whisper_runtime_installed === false;
         const runtimeModelName = settings.data.runtime_local_model?.model ?? localFoundation?.model;
         const dailySummaryStatus = wsAi
           ? wsAi.active_mode === "cloud_byok"
@@ -13381,6 +13385,10 @@ function Settings({
         const transcriptionStatusCopy =
           transcriberReadyFlag === true
             ? (zh ? "✅ 本地 Whisper 已就绪（完全离线）" : "✅ Offline Whisper ready")
+            : whisperRuntimeMissing
+              ? (zh
+                  ? "⚠️ 模型权重已就绪，但缺少 mlx-whisper 运行时（暂不能转写）"
+                  : "⚠️ Weights ready, but mlx-whisper runtime is missing")
             : transcriberReadyFlag === false
               ? (zh ? "❌ 尚未设置（仅导入音视频转文字时需要）" : "❌ Not configured yet (needed only for local audio/video speech-to-text)")
               : (zh ? "⚪ 点击下方查看本地转写目录状态" : "⚪ Check local speech model setup");
@@ -13460,6 +13468,8 @@ function Settings({
             <WorkspaceAiSettingsPanel id="settings-models" initial={settings.data.workspace_ai} onConfigChange={setLiveWorkspaceAi} />
             <WhisperQuickDownloadPanel
               ready={transcriberReadyFlag}
+              runtimeInstalled={wsAi?.whisper_runtime_installed}
+              weightsReady={wsAi?.whisper_weights_ready}
               activeSlug={wsAi?.active_whisper_slug}
               catalog={wsAi?.curated_whisper_models}
               onReady={() => setRevision(current => current + 1)}

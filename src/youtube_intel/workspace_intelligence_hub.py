@@ -14,8 +14,10 @@ Weekly V1 light up natively.
 from __future__ import annotations
 
 import base64
+import contextlib
 import hashlib
 import http.client
+import importlib.util
 import io
 import ipaddress
 import json
@@ -28,6 +30,7 @@ import socket
 import sqlite3
 import ssl
 import stat
+import struct
 import sys
 import tempfile
 import threading
@@ -37,7 +40,7 @@ import urllib.error
 import urllib.request
 import uuid
 import zipfile
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -46,7 +49,7 @@ from http import HTTPStatus
 from pathlib import Path, PureWindowsPath
 from types import SimpleNamespace
 from typing import Any, Protocol, cast
-from urllib.parse import parse_qsl, quote, urlencode, urlparse, urlsplit, urlunsplit
+from urllib.parse import parse_qsl, quote, urlencode, urljoin, urlparse, urlsplit, urlunsplit
 
 from youtube_intel.brief import WeeklyBriefError, WeeklyBriefService
 from youtube_intel.config import _validate_loopback_http_base_url
@@ -3396,6 +3399,166 @@ class _FastOfflineMlxLectureTranscriber:
         )
 
 
+MAX_WHISPER_REPO_FILES = 32
+MAX_WHISPER_SINGLE_FILE_BYTES = 2 * 1024 * 1024 * 1024
+MAX_WHISPER_TOTAL_BYTES = 4 * 1024 * 1024 * 1024
+MAX_WHISPER_REDIRECT_HOPS = 5
+
+
+def _is_mlx_whisper_runtime_installed() -> bool:
+    return importlib.util.find_spec("mlx_whisper") is not None
+
+
+def _validate_whisper_model_dir(model_dir: Path) -> bool:
+    if not model_dir.is_dir() or model_dir.is_symlink():
+        return False
+    cfg_path = model_dir / "config.json"
+    if not cfg_path.is_file() or cfg_path.is_symlink():
+        return False
+    try:
+        cfg_size = cfg_path.stat().st_size
+        if cfg_size < 2 or cfg_size > 10 * 1024 * 1024:
+            return False
+        cfg_obj = json.loads(cfg_path.read_text(encoding="utf-8"))
+        if not isinstance(cfg_obj, dict):
+            return False
+    except (OSError, UnicodeDecodeError, ValueError):
+        return False
+
+    weight_files = sorted(
+        [
+            p
+            for p in (*model_dir.rglob("*.npz"), *model_dir.rglob("*.safetensors"))
+            if p.is_file() and not p.is_symlink()
+        ]
+    )
+    if not weight_files:
+        return False
+
+    for wpath in weight_files:
+        try:
+            wsize = wpath.stat().st_size
+        except OSError:
+            return False
+        if wpath.suffix.lower() == ".npz":
+            if wsize < 22:
+                return False
+            try:
+                with zipfile.ZipFile(wpath, "r") as zf:
+                    infos = zf.infolist()
+                    if not infos:
+                        return False
+                    saw_npy = False
+                    for info in infos:
+                        with zf.open(info, "r") as member:
+                            head = member.read(6)
+                        if info.filename.endswith(".npy"):
+                            saw_npy = True
+                            if head[:6] != b"\x93NUMPY":
+                                return False
+                    if not saw_npy:
+                        return False
+            except (zipfile.BadZipFile, OSError, EOFError, ValueError):
+                return False
+        else:
+            if wsize < 10:
+                return False
+            try:
+                with wpath.open("rb") as handle:
+                    len_bytes = handle.read(8)
+                    if len(len_bytes) != 8:
+                        return False
+                    hlen = struct.unpack("<Q", len_bytes)[0]
+                    payload_avail = wsize - 8
+                    if hlen < 2 or hlen > min(100 * 1024 * 1024, payload_avail):
+                        return False
+                    raw_header = handle.read(hlen)
+                    if len(raw_header) != hlen:
+                        return False
+                header_obj = json.loads(raw_header.decode("utf-8"))
+                if not isinstance(header_obj, dict):
+                    return False
+                data_bytes = wsize - 8 - hlen
+                for key, entry in header_obj.items():
+                    if key == "__metadata__":
+                        continue
+                    if not isinstance(entry, Mapping):
+                        return False
+                    offsets = entry.get("data_offsets")
+                    if not isinstance(offsets, list) or len(offsets) != 2:
+                        return False
+                    start_off, end_off = offsets[0], offsets[1]
+                    if (
+                        isinstance(start_off, bool)
+                        or isinstance(end_off, bool)
+                        or not isinstance(start_off, int)
+                        or not isinstance(end_off, int)
+                        or start_off < 0
+                        or end_off < start_off
+                        or end_off > data_bytes
+                    ):
+                        return False
+            except (OSError, UnicodeDecodeError, ValueError, struct.error):
+                return False
+
+    for jpath in model_dir.rglob("*.json"):
+        if jpath == cfg_path:
+            continue
+        if jpath.is_symlink() or not jpath.is_file():
+            return False
+        try:
+            if jpath.stat().st_size > 50 * 1024 * 1024:
+                return False
+            json.loads(jpath.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, ValueError):
+            return False
+    return True
+
+
+class _StrictHttpsRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Validate every HTTPS redirect hop before connecting to prevent scheme downgrade / SSRF."""
+
+    def redirect_request(
+        self,
+        req: urllib.request.Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+        newurl: str,
+    ) -> urllib.request.Request | None:
+        hops = int(getattr(req, "_whisper_redirect_hops", 0)) + 1
+        if hops > MAX_WHISPER_REDIRECT_HOPS:
+            raise urllib.error.URLError("模型下载重定向次数超出安全限制。")
+        target = urljoin(req.full_url, str(newurl or ""))
+        parts = urlsplit(target)
+        host = (parts.hostname or "").strip().lower().rstrip(".")
+        if (
+            parts.scheme.lower() != "https"
+            or parts.username is not None
+            or parts.password is not None
+            or not host
+            or host == "localhost"
+            or host.endswith(".local")
+            or host.endswith(".internal")
+        ):
+            raise urllib.error.URLError("拒绝不安全的非 HTTPS 或本地重定向目标。")
+        try:
+            literal_ip = ipaddress.ip_address(host.strip("[]"))
+        except ValueError:
+            literal_ip = None
+        if literal_ip is not None and _is_non_public_ip(literal_ip):
+            raise urllib.error.URLError("拒绝重定向到内网或保留地址。")
+        try:
+            _verify_cloud_endpoint_dns(target)
+        except (ValueError, ApiError) as err:
+            raise urllib.error.URLError(f"拒绝不安全的重定向目标: {err}") from err
+        next_req = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if next_req is not None:
+            setattr(next_req, "_whisper_redirect_hops", hops)
+        return next_req
+
+
 def _discover_default_mlx_model_dir(project_root: Path) -> Path | None:
     model_json = project_root / ".local-transcription" / "model.json"
     if model_json.is_file() and not model_json.is_symlink():
@@ -3405,7 +3568,7 @@ def _discover_default_mlx_model_dir(project_root: Path) -> Path | None:
             raw_cfg = None
         if isinstance(raw_cfg, Mapping) and isinstance(raw_cfg.get("model_path"), str):
             configured = Path(raw_cfg["model_path"])
-            if configured.is_dir() and (configured / "config.json").is_file():
+            if _validate_whisper_model_dir(configured):
                 return configured
     candidate_roots = [
         *(
@@ -3423,12 +3586,12 @@ def _discover_default_mlx_model_dir(project_root: Path) -> Path | None:
     for root in candidate_roots:
         if not root.exists():
             continue
-        if (root / "config.json").is_file():
+        if _validate_whisper_model_dir(root):
             model_dir = root
             break
         if root.is_dir():
             for child in sorted(root.iterdir()):
-                if child.is_dir() and (child / "config.json").is_file():
+                if _validate_whisper_model_dir(child):
                     model_dir = child
                     break
         if model_dir is not None:
@@ -3437,6 +3600,8 @@ def _discover_default_mlx_model_dir(project_root: Path) -> Path | None:
 
 
 def _discover_default_mlx_transcriber(project_root: Path) -> MediaTranscriber | None:
+    if not _is_mlx_whisper_runtime_installed():
+        return None
     model_dir = _discover_default_mlx_model_dir(project_root)
     if model_dir is None:
         return None
@@ -3523,10 +3688,18 @@ class WorkspaceIntelligenceHub:
             "current_file": "",
             "completed_files": 0,
             "total_files": 0,
+            "completed_bytes": 0,
+            "total_bytes": 0,
             "percent": 0,
             "error": None,
         }
         self._whisper_download_thread: threading.Thread | None = None
+        self._cancel_lock = threading.Lock()
+        self._active_cancel_events: dict[str, threading.Event] = {}
+        self._active_request_closables: dict[str, list[Any]] = {}
+        self._cancelled_request_ids: deque[str] = deque(maxlen=256)
+        self._cancelled_request_set: set[str] = set()
+        self._request_ctx = threading.local()
         self._db_lock = threading.RLock()
         self._visual_locks_guard = threading.Lock()
         self._visual_video_locks: dict[str, threading.Lock] = {}
@@ -3555,6 +3728,110 @@ class WorkspaceIntelligenceHub:
             return self._http_opener.open(req, timeout=timeout)
         return self._default_no_redirect_opener.open(req, timeout=timeout)
 
+    @contextlib.contextmanager
+    def _track_cancellable_response(self, resp: Any) -> Any:
+        req_id = getattr(self._request_ctx, "request_id", None)
+        if not req_id:
+            yield resp
+            return
+        with self._cancel_lock:
+            cancelled = req_id in self._cancelled_request_set
+            ev = self._active_cancel_events.get(req_id)
+            if not cancelled and ev is not None and ev.is_set():
+                cancelled = True
+            if not cancelled:
+                self._active_request_closables.setdefault(req_id, []).append(resp)
+        if cancelled:
+            try:
+                resp.close()
+            except Exception:  # noqa: BLE001
+                pass
+            raise ApiError(HTTPStatus.CONFLICT, "REQUEST_CANCELLED", "请求已取消。")
+        try:
+            yield resp
+        finally:
+            with self._cancel_lock:
+                bucket = self._active_request_closables.get(req_id)
+                if bucket and resp in bucket:
+                    bucket.remove(resp)
+
+    @staticmethod
+    def _sanitize_client_request_id(raw: object) -> str | None:
+        if not isinstance(raw, str):
+            return None
+        cleaned = raw.strip()
+        if not cleaned or len(cleaned) > 96:
+            return None
+        if re.fullmatch(r"[A-Za-z0-9._-]+", cleaned) is None:
+            return None
+        return cleaned
+
+    def cancel_client_request(self, request_id: str) -> dict[str, object]:
+        clean_id = self._sanitize_client_request_id(request_id)
+        if clean_id is None:
+            raise ValueError("request_id format is invalid")
+        to_close: list[Any] = []
+        with self._cancel_lock:
+            if clean_id not in self._cancelled_request_set:
+                if (
+                    self._cancelled_request_ids.maxlen is not None
+                    and len(self._cancelled_request_ids) >= self._cancelled_request_ids.maxlen
+                ):
+                    evicted = self._cancelled_request_ids.popleft()
+                    self._cancelled_request_set.discard(evicted)
+                self._cancelled_request_ids.append(clean_id)
+                self._cancelled_request_set.add(clean_id)
+            ev = self._active_cancel_events.get(clean_id)
+            if ev is not None:
+                ev.set()
+            bucket = self._active_request_closables.get(clean_id)
+            if bucket:
+                to_close = list(bucket)
+        for handle in to_close:
+            try:
+                handle.close()
+            except Exception:  # noqa: BLE001
+                pass
+        return {"cancelled": True, "request_id": clean_id}
+
+    def _begin_cancellable_request(
+        self, request_id: str | None
+    ) -> threading.Event | None:
+        if request_id is None:
+            return None
+        with self._cancel_lock:
+            ev = threading.Event()
+            if request_id in self._cancelled_request_set:
+                ev.set()
+            self._active_cancel_events[request_id] = ev
+            return ev
+
+    def _is_request_cancelled(
+        self, request_id: str | None, event: threading.Event | None = None
+    ) -> bool:
+        if event is not None and event.is_set():
+            return True
+        if request_id is None:
+            return False
+        with self._cancel_lock:
+            return request_id in self._cancelled_request_set
+
+    def _raise_if_cancelled(
+        self,
+        request_id: str | None,
+        event: threading.Event | None,
+        message: str = "请求已取消。",
+    ) -> None:
+        if self._is_request_cancelled(request_id, event):
+            raise ApiError(HTTPStatus.CONFLICT, "REQUEST_CANCELLED", message)
+
+    def _end_cancellable_request(self, request_id: str | None) -> None:
+        if request_id is None:
+            return
+        with self._cancel_lock:
+            self._active_cancel_events.pop(request_id, None)
+            self._active_request_closables.pop(request_id, None)
+
     def _open_pinned_cloud_url(
         self,
         req: urllib.request.Request,
@@ -3578,14 +3855,20 @@ class WorkspaceIntelligenceHub:
                 "CLOUD_ENDPOINT_BLOCKED",
                 "云端 API 请求目标与已验证主机不一致，已按安全策略拦截。",
             )
-        if self._http_opener is not None:
-            return self._http_opener.open(req, timeout=timeout)
-        return self._default_no_redirect_opener.open(req, timeout=timeout)
+        opener = (
+            self._http_opener
+            if self._http_opener is not None
+            else self._default_no_redirect_opener
+        )
+        return self._track_cancellable_response(opener.open(req, timeout=timeout))
 
     def _open_loopback_url(self, req: urllib.request.Request, *, timeout: float) -> Any:
-        if self._http_opener is not None:
-            return self._http_opener.open(req, timeout=timeout)
-        return self._loopback_direct_opener.open(req, timeout=timeout)
+        opener = (
+            self._http_opener
+            if self._http_opener is not None
+            else self._loopback_direct_opener
+        )
+        return self._track_cancellable_response(opener.open(req, timeout=timeout))
 
     def _probe_ollama_model_vision(self, base_url: str, model: str) -> bool | None:
         active_opener = (
@@ -3596,7 +3879,14 @@ class WorkspaceIntelligenceHub:
         return _probe_ollama_model_vision_http(base_url, model, opener=active_opener)
 
     def has_media_transcriber(self) -> bool:
-        return self._media_transcriber is not None
+        tx = self._media_transcriber
+        if tx is None:
+            return False
+        if isinstance(tx, _FastOfflineMlxLectureTranscriber):
+            return _is_mlx_whisper_runtime_installed() and _validate_whisper_model_dir(
+                tx.model_path
+            )
+        return True
 
     def get_transcribe_job(self, video_id: str) -> dict[str, Any] | None:
         with self._transcribe_lock:
@@ -3937,6 +4227,9 @@ class WorkspaceIntelligenceHub:
             cfg.get("has_row") == "1"
             and cfg.get("cloud_authorized_endpoint", "") != cfg["cloud_base_url"]
         )
+        whisper_runtime_installed = _is_mlx_whisper_runtime_installed()
+        whisper_weights_ready = _discover_default_mlx_model_dir(self._project_root) is not None
+        local_mlx_ready = self.has_media_transcriber()
         return {
             "active_mode": cfg["active_mode"],
             "ollama_base_url": cfg["ollama_base_url"],
@@ -3947,7 +4240,9 @@ class WorkspaceIntelligenceHub:
             "cloud_base_url": cfg["cloud_base_url"],
             "cloud_model": cfg["cloud_model"],
             "cloud_key_configured": self._has_byok_key(),
-            "local_mlx_Whisper_ready": self._media_transcriber is not None,
+            "local_mlx_Whisper_ready": local_mlx_ready,
+            "whisper_runtime_installed": whisper_runtime_installed,
+            "whisper_weights_ready": whisper_weights_ready,
             "active_whisper_slug": self._current_whisper_slug(),
             "curated_ollama_models": [dict(item) for item in CURATED_OLLAMA_MODELS],
             "curated_whisper_models": [dict(item) for item in CURATED_WHISPER_MODELS],
@@ -6747,12 +7042,14 @@ class WorkspaceIntelligenceHub:
         *,
         max_frames: int = DEFAULT_KEYFRAME_COUNT,
         allow_cloud: bool = True,
+        client_request_id: str | None = None,
     ) -> dict[str, object]:
         with self._visual_lock_for(video_id):
             return self._analyze_video_keyframes_unlocked(
                 video_id,
                 max_frames=max_frames,
                 allow_cloud=allow_cloud,
+                client_request_id=client_request_id,
             )
 
     def _analyze_video_keyframes_unlocked(
@@ -6761,10 +7058,39 @@ class WorkspaceIntelligenceHub:
         *,
         max_frames: int = DEFAULT_KEYFRAME_COUNT,
         allow_cloud: bool = True,
+        client_request_id: str | None = None,
     ) -> dict[str, object]:
         if isinstance(max_frames, bool) or not isinstance(max_frames, int):
             raise ValueError("max_frames must be an integer")
+        clean_request_id = self._sanitize_client_request_id(client_request_id)
+        cancel_event = self._begin_cancellable_request(clean_request_id)
+        prev_ctx_req_id = getattr(self._request_ctx, "request_id", None)
+        self._request_ctx.request_id = clean_request_id
         bounded_max = max(MIN_KEYFRAME_COUNT, min(MAX_KEYFRAME_COUNT, max_frames))
+        try:
+            return self._analyze_video_keyframes_inner(
+                video_id,
+                bounded_max=bounded_max,
+                allow_cloud=allow_cloud,
+                clean_request_id=clean_request_id,
+                cancel_event=cancel_event,
+            )
+        finally:
+            self._request_ctx.request_id = prev_ctx_req_id
+            self._end_cancellable_request(clean_request_id)
+
+    def _analyze_video_keyframes_inner(
+        self,
+        video_id: str,
+        *,
+        bounded_max: int,
+        allow_cloud: bool,
+        clean_request_id: str | None,
+        cancel_event: threading.Event | None,
+    ) -> dict[str, object]:
+        self._raise_if_cancelled(
+            clean_request_id, cancel_event, "已取消本次关键画面分析。"
+        )
         video, source, media_path = self._resolve_local_video_target(video_id)
         duration = float(
             source.get("duration_seconds")
@@ -6787,6 +7113,9 @@ class WorkspaceIntelligenceHub:
         gen_dir = kf_dir / gen_id
         os.chmod(stage_dir, 0o700)
         try:
+            self._raise_if_cancelled(
+                clean_request_id, cancel_event, "已取消本次关键画面分析。"
+            )
             try:
                 keyframes = extract_video_keyframes(
                     media_path,
@@ -6796,6 +7125,10 @@ class WorkspaceIntelligenceHub:
                 )
             except VisualExtractionError as err:
                 raise ApiError(HTTPStatus.CONFLICT, err.code, str(err)) from err
+
+            self._raise_if_cancelled(
+                clean_request_id, cancel_event, "已取消本次关键画面分析。"
+            )
 
             timed = self._repository.get_verified_timed_transcript(video_id=video_id)
             cues = timed.cues if timed is not None else ()
@@ -6858,12 +7191,24 @@ class WorkspaceIntelligenceHub:
                 + "\n</untrusted_frame_transcript_context>"
             )
 
-            parsed, provider_label, model_label = self._complete_vision_json(
-                system_prompt=system_prompt,
-                user_prompt=user_prompt,
-                image_paths=[kf.path for kf in keyframes],
-                max_tokens=2200,
-                allow_cloud=allow_cloud,
+            try:
+                parsed, provider_label, model_label = self._complete_vision_json(
+                    system_prompt=system_prompt,
+                    user_prompt=user_prompt,
+                    image_paths=[kf.path for kf in keyframes],
+                    max_tokens=2200,
+                    allow_cloud=allow_cloud,
+                )
+            except Exception as err:
+                if self._is_request_cancelled(clean_request_id, cancel_event):
+                    raise ApiError(
+                        HTTPStatus.CONFLICT,
+                        "REQUEST_CANCELLED",
+                        "已取消本次关键画面分析。",
+                    ) from err
+                raise
+            self._raise_if_cancelled(
+                clean_request_id, cancel_event, "已取消本次关键画面分析。"
             )
 
             raw_frames_map: dict[int, Mapping[str, Any]] = {}
@@ -6963,6 +7308,9 @@ class WorkspaceIntelligenceHub:
             frames_json = json.dumps(hydrated_frames, ensure_ascii=False)
             takeaways_json = json.dumps(visual_takeaways_zh, ensure_ascii=False)
 
+            self._raise_if_cancelled(
+                clean_request_id, cancel_event, "已取消本次关键画面分析。"
+            )
             ai_brief_updated = False
             kf_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
             os.chmod(kf_dir, 0o700)
@@ -6971,6 +7319,9 @@ class WorkspaceIntelligenceHub:
             with self._db_lock:
                 conn = self._connect_write()
                 try:
+                    self._raise_if_cancelled(
+                        clean_request_id, cancel_event, "已取消本次关键画面分析。"
+                    )
                     with conn:
                         conn.execute(
                             """
@@ -8806,6 +9157,34 @@ class WorkspaceIntelligenceHub:
         question = _clean_text(payload.get("question"), max_len=500)
         if not question:
             raise ValueError("question must be a non-empty string")
+        clean_request_id = self._sanitize_client_request_id(
+            payload.get("client_request_id")
+        )
+        cancel_event = self._begin_cancellable_request(clean_request_id)
+        prev_ctx_req_id = getattr(self._request_ctx, "request_id", None)
+        self._request_ctx.request_id = clean_request_id
+        try:
+            self._raise_if_cancelled(
+                clean_request_id, cancel_event, "已取消本次跨来源提问。"
+            )
+            return self._ask_research_question_impl(
+                payload,
+                question=question,
+                clean_request_id=clean_request_id,
+                cancel_event=cancel_event,
+            )
+        finally:
+            self._request_ctx.request_id = prev_ctx_req_id
+            self._end_cancellable_request(clean_request_id)
+
+    def _ask_research_question_impl(
+        self,
+        payload: Mapping[str, object],
+        *,
+        question: str,
+        clean_request_id: str | None,
+        cancel_event: threading.Event | None,
+    ) -> dict[str, object]:
         raw_starred_only = payload.get("starred_only", False)
         if raw_starred_only is not None and type(raw_starred_only) is not bool:
             raise ValueError("starred_only must be a boolean")
@@ -9090,10 +9469,23 @@ class WorkspaceIntelligenceHub:
             + "\n".join(prompt_blocks)
             + "\n</untrusted_evidence_candidates>"
         )
-        parsed, provider_label, model_label = self._complete_json(
-            system_prompt=system_prompt,
-            user_prompt=user_prompt,
-            max_tokens=1800,
+        self._raise_if_cancelled(
+            clean_request_id, cancel_event, "已取消本次跨来源提问。"
+        )
+        try:
+            parsed, provider_label, model_label = self._complete_json(
+                system_prompt=system_prompt,
+                user_prompt=user_prompt,
+                max_tokens=1800,
+            )
+        except Exception as err:
+            if self._is_request_cancelled(clean_request_id, cancel_event):
+                raise ApiError(
+                    HTTPStatus.CONFLICT, "REQUEST_CANCELLED", "已取消本次跨来源提问。"
+                ) from err
+            raise
+        self._raise_if_cancelled(
+            clean_request_id, cancel_event, "已取消本次跨来源提问。"
         )
 
         answer_zh = _clean_text(
@@ -9353,6 +9745,9 @@ class WorkspaceIntelligenceHub:
         )
 
         with self._db_lock:
+            self._raise_if_cancelled(
+                clean_request_id, cancel_event, "已取消本次跨来源提问。"
+            )
             conn = self._connect_write()
             try:
                 with conn:
@@ -13575,6 +13970,8 @@ class WorkspaceIntelligenceHub:
                 "current_file": "准备文件列表…",
                 "completed_files": 0,
                 "total_files": 0,
+                "completed_bytes": 0,
+                "total_bytes": 0,
                 "percent": 0,
                 "error": None,
             }
@@ -13594,10 +13991,8 @@ class WorkspaceIntelligenceHub:
                     final_dir = self._default_whisper_download(
                         cleaned_id, slug, cleaned_mirror, report
                     )
-                if not (final_dir / "config.json").is_file() or not (
-                    any(final_dir.glob("*.safetensors")) or any(final_dir.glob("*.npz"))
-                ):
-                    raise RuntimeError("下载的语音模型文件不完整，请重试。")
+                if not _validate_whisper_model_dir(final_dir):
+                    raise RuntimeError("下载的语音模型文件不完整或容器损坏，已拒绝启用。")
 
                 tx_root = self._project_root / ".local-transcription"
                 tx_root.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -13609,25 +14004,42 @@ class WorkspaceIntelligenceHub:
                 os.chmod(cfg_tmp, 0o600)
                 os.replace(cfg_tmp, tx_root / "model.json")
 
-                self._media_transcriber = _FastOfflineMlxLectureTranscriber(
-                    model_path=final_dir,
-                    temporary_root=tx_root / "tmp",
-                )
-                if on_ready is not None:
-                    try:
-                        on_ready(str(final_dir))
-                    except Exception:  # noqa: BLE001
-                        pass
-                report(
-                    {
-                        "state": "succeeded",
-                        "model_id": cleaned_id,
-                        "slug": slug,
-                        "current_file": "已就绪并自动完成配置",
-                        "percent": 100,
-                        "error": None,
-                    }
-                )
+                if _is_mlx_whisper_runtime_installed():
+                    self._media_transcriber = _FastOfflineMlxLectureTranscriber(
+                        model_path=final_dir,
+                        temporary_root=tx_root / "tmp",
+                    )
+                    if on_ready is not None:
+                        try:
+                            on_ready(str(final_dir))
+                        except Exception:  # noqa: BLE001
+                            pass
+                    report(
+                        {
+                            "state": "succeeded",
+                            "model_id": cleaned_id,
+                            "slug": slug,
+                            "current_file": "已就绪并自动完成配置",
+                            "percent": 100,
+                            "error": None,
+                        }
+                    )
+                else:
+                    if isinstance(self._media_transcriber, _FastOfflineMlxLectureTranscriber):
+                        self._media_transcriber = None
+                    report(
+                        {
+                            "state": "runtime_missing",
+                            "model_id": cleaned_id,
+                            "slug": slug,
+                            "current_file": "权重已校验保存，但缺少 mlx-whisper 运行时",
+                            "percent": 100,
+                            "error": (
+                                "语音模型权重已完整保存，但当前 Python 环境缺少 mlx-whisper 运行时，"
+                                "暂不可直接转写本地音视频（请先安装 mlx-whisper 后重启工作区）。"
+                            ),
+                        }
+                    )
             except Exception as err:  # noqa: BLE001
                 err_msg = str(err).strip() or "语音模型下载失败，建议切换「国内镜像加速」后重试。"
                 report(
@@ -13650,6 +14062,13 @@ class WorkspaceIntelligenceHub:
         thread.start()
         return snapshot
 
+    @staticmethod
+    def _build_whisper_https_opener() -> urllib.request.OpenerDirector:
+        return urllib.request.build_opener(
+            urllib.request.ProxyHandler({}),
+            _StrictHttpsRedirectHandler(),
+        )
+
     def _download_hf_repo_via_urllib(
         self,
         *,
@@ -13663,6 +14082,7 @@ class WorkspaceIntelligenceHub:
         if re.fullmatch(r"[A-Za-z0-9._-]+/[A-Za-z0-9._-]+", model_id) is None:
             raise ValueError("Invalid Whisper model repository id")
 
+        opener = self._build_whisper_https_opener()
         meta_url = f"{endpoint}/api/models/{model_id}"
         meta_req = urllib.request.Request(
             meta_url,
@@ -13672,7 +14092,12 @@ class WorkspaceIntelligenceHub:
                 "User-Agent": "youtube-intel-workspace/1.0",
             },
         )
-        with urllib.request.urlopen(meta_req, timeout=30.0) as meta_resp:
+        with opener.open(meta_req, timeout=30.0) as meta_resp:
+            actual_meta_url = getattr(meta_resp, "geturl", lambda: meta_url)()
+            if isinstance(actual_meta_url, str) and actual_meta_url:
+                parsed_meta = urlsplit(actual_meta_url)
+                if parsed_meta.scheme and parsed_meta.scheme.lower() != "https":
+                    raise RuntimeError("拒绝非 HTTPS 元数据重定向。")
             raw_meta = meta_resp.read(4 * 1024 * 1024 + 1)
         if len(raw_meta) > 4 * 1024 * 1024:
             raise RuntimeError("模型元数据超出安全大小限制。")
@@ -13695,6 +14120,8 @@ class WorkspaceIntelligenceHub:
             if name == "config.json"
             or name.endswith((".safetensors", ".npz", ".json", ".tiktoken", ".txt"))
         ]
+        if len(selected) > MAX_WHISPER_REPO_FILES:
+            raise RuntimeError("模型仓库文件数量超出安全限制。")
         if "config.json" not in selected or not any(
             name.endswith((".safetensors", ".npz")) for name in selected
         ):
@@ -13702,20 +14129,32 @@ class WorkspaceIntelligenceHub:
 
         staging_root = staging_dir.resolve()
         total_files = len(selected)
-        max_file_bytes = 2 * 1024 * 1024 * 1024
-        report({"total_files": total_files, "completed_files": 0, "percent": 2})
+        cumulative_bytes = 0
+        report(
+            {
+                "total_files": total_files,
+                "completed_files": 0,
+                "completed_bytes": 0,
+                "total_bytes": 0,
+                "percent": 2,
+            }
+        )
 
         for idx, filename in enumerate(selected, start=1):
             dest = (staging_root / filename).resolve()
             if not dest.is_relative_to(staging_root) or dest == staging_root:
                 raise ValueError("Unsafe repository file path")
             dest.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            base_pct = 2 + round(((idx - 1) * 90) / total_files)
+            span_pct = max(1, round(90 / total_files))
             report(
                 {
                     "current_file": filename,
                     "completed_files": idx - 1,
                     "total_files": total_files,
-                    "percent": min(95, max(2, round(((idx - 1) * 95) / total_files))),
+                    "completed_bytes": 0,
+                    "total_bytes": 0,
+                    "percent": min(94, base_pct),
                 }
             )
             file_url = f"{endpoint}/{model_id}/resolve/main/{quote(filename, safe='/')}"
@@ -13727,21 +14166,76 @@ class WorkspaceIntelligenceHub:
             part_path = dest.parent / f".{dest.name}.{uuid.uuid4().hex[:8]}.part"
             written = 0
             try:
-                with urllib.request.urlopen(file_req, timeout=120.0) as file_resp:
+                with opener.open(file_req, timeout=120.0) as file_resp:
                     actual_url = getattr(file_resp, "geturl", lambda: file_url)()
                     if isinstance(actual_url, str) and actual_url:
-                        parsed_actual = urlparse(actual_url)
+                        parsed_actual = urlsplit(actual_url)
                         if parsed_actual.scheme and parsed_actual.scheme.lower() != "https":
                             raise RuntimeError("拒绝非 HTTPS 重定向。")
+                    raw_cl = None
+                    resp_headers = getattr(file_resp, "headers", None)
+                    if resp_headers is not None and hasattr(resp_headers, "get"):
+                        raw_cl = resp_headers.get("Content-Length")
+                    expected_len: int | None = None
+                    if raw_cl is not None and str(raw_cl).strip():
+                        try:
+                            expected_len = int(str(raw_cl).strip())
+                        except ValueError as exc:
+                            raise RuntimeError("模型响应头 Content-Length 无效。") from exc
+                        if expected_len < 0:
+                            raise RuntimeError("模型响应头 Content-Length 无效。")
+                        if expected_len > MAX_WHISPER_SINGLE_FILE_BYTES:
+                            raise RuntimeError("单个模型文件超出允许上限。")
+                        if cumulative_bytes + expected_len > MAX_WHISPER_TOTAL_BYTES:
+                            raise RuntimeError("模型仓库总下载大小超出允许上限。")
+                    if expected_len:
+                        report({"completed_bytes": 0, "total_bytes": expected_len})
+
+                    last_report_mono = time.monotonic()
+                    last_reported_bytes = 0
                     with part_path.open("wb") as handle:
                         while True:
                             chunk = file_resp.read(64 * 1024)
                             if not chunk:
                                 break
                             written += len(chunk)
-                            if written > max_file_bytes:
-                                raise RuntimeError("模型权重文件超出允许上限。")
+                            cumulative_bytes += len(chunk)
+                            if written > MAX_WHISPER_SINGLE_FILE_BYTES:
+                                raise RuntimeError("单个模型权重文件超出允许上限。")
+                            if cumulative_bytes > MAX_WHISPER_TOTAL_BYTES:
+                                raise RuntimeError("模型仓库总下载大小超出允许上限。")
                             handle.write(chunk)
+                            now_mono = time.monotonic()
+                            if (
+                                written - last_reported_bytes >= 512 * 1024
+                                or now_mono - last_report_mono >= 0.25
+                            ):
+                                last_reported_bytes = written
+                                last_report_mono = now_mono
+                                file_ratio = (
+                                    min(1.0, written / expected_len)
+                                    if expected_len and expected_len > 0
+                                    else 0.0
+                                )
+                                pct = min(95, max(base_pct, round(base_pct + span_pct * file_ratio)))
+                                report(
+                                    {
+                                        "completed_bytes": written,
+                                        "total_bytes": expected_len or 0,
+                                        "percent": pct,
+                                    }
+                                )
+                    if expected_len is not None and written != expected_len:
+                        raise RuntimeError(
+                            f"模型文件 {filename} 下载不完整（期望 {expected_len} 字节，实际 {written} 字节）。"
+                        )
+                    report(
+                        {
+                            "completed_bytes": written,
+                            "total_bytes": expected_len or written,
+                            "percent": min(95, base_pct + span_pct),
+                        }
+                    )
                 os.chmod(part_path, 0o600)
                 os.replace(part_path, dest)
             except Exception:
@@ -13796,6 +14290,8 @@ class WorkspaceIntelligenceHub:
                         if name == "config.json"
                         or name.endswith((".safetensors", ".npz", ".json", ".tiktoken", ".txt"))
                     ]
+                    if len(selected) > MAX_WHISPER_REPO_FILES:
+                        raise RuntimeError("模型仓库文件数量超出安全限制。")
                     if "config.json" not in selected or not any(
                         name.endswith((".safetensors", ".npz")) for name in selected
                     ):
@@ -13827,6 +14323,8 @@ class WorkspaceIntelligenceHub:
                         report=report,
                     )
                 report({"state": "verifying", "current_file": "校验模型权重…", "percent": 98})
+                if not _validate_whisper_model_dir(staging_dir):
+                    raise RuntimeError("下载的模型权重校验失败（文件损坏或截断），已自动清理并拒绝启用。")
                 if target_dir.exists():
                     shutil.rmtree(target_dir)
                 os.replace(staging_dir, target_dir)

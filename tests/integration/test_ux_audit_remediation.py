@@ -102,7 +102,7 @@ def test_p1_02_whisper_download_stdlib_fallback_without_huggingface_hub(
     import builtins
     import importlib
     import json
-    import urllib.request
+    import struct
 
     env = _build_env(tmp_path, monkeypatch)
     hub = env["hub"]
@@ -116,10 +116,13 @@ def test_p1_02_whisper_download_stdlib_fallback_without_huggingface_hub(
 
     monkeypatch.setattr(builtins, "__import__", _blocking_import)
 
+    valid_safetensors = struct.pack("<Q", 2) + b"{}"
+
     class _FakeResp:
         def __init__(self, body: bytes, url: str) -> None:
             self._buf = io.BytesIO(body)
             self._url = url
+            self.headers = {"Content-Length": str(len(body))}
 
         def read(self, n: int = -1) -> bytes:
             return self._buf.read(n)
@@ -135,26 +138,27 @@ def test_p1_02_whisper_download_stdlib_fallback_without_huggingface_hub(
 
     requests_seen: list[str] = []
 
-    def _fake_urlopen(req: object, timeout: float = 30.0) -> _FakeResp:
-        del timeout
-        url = req.full_url if hasattr(req, "full_url") else str(req)  # type: ignore[union-attr]
-        requests_seen.append(url)
-        if url.endswith("/api/models/mlx-community/whisper-small-mlx"):
-            payload = {
-                "siblings": [
-                    {"rfilename": "config.json"},
-                    {"rfilename": "weights.safetensors"},
-                    {"rfilename": "../escape.txt"},
-                ]
-            }
-            return _FakeResp(json.dumps(payload).encode("utf-8"), url)
-        if url.endswith("/resolve/main/config.json"):
-            return _FakeResp(b'{"model_type":"whisper"}', url)
-        if url.endswith("/resolve/main/weights.safetensors"):
-            return _FakeResp(b"SAFETENSORS_STUB", url)
-        raise AssertionError(f"Unexpected URL: {url}")
+    class _FakeOpener:
+        def open(self, req: object, timeout: float = 30.0) -> _FakeResp:
+            del timeout
+            url = req.full_url if hasattr(req, "full_url") else str(req)  # type: ignore[union-attr]
+            requests_seen.append(url)
+            if url.endswith("/api/models/mlx-community/whisper-small-mlx"):
+                payload = {
+                    "siblings": [
+                        {"rfilename": "config.json"},
+                        {"rfilename": "weights.safetensors"},
+                        {"rfilename": "../escape.txt"},
+                    ]
+                }
+                return _FakeResp(json.dumps(payload).encode("utf-8"), url)
+            if url.endswith("/resolve/main/config.json"):
+                return _FakeResp(b'{"model_type":"whisper"}', url)
+            if url.endswith("/resolve/main/weights.safetensors"):
+                return _FakeResp(valid_safetensors, url)
+            raise AssertionError(f"Unexpected URL: {url}")
 
-    monkeypatch.setattr(urllib.request, "urlopen", _fake_urlopen)
+    monkeypatch.setattr(hub, "_build_whisper_https_opener", lambda: _FakeOpener())
     events: list[dict[str, object]] = []
     out_dir = hub._default_whisper_download(
         "mlx-community/whisper-small-mlx",
@@ -164,9 +168,10 @@ def test_p1_02_whisper_download_stdlib_fallback_without_huggingface_hub(
     )
     assert out_dir.is_dir()
     assert (out_dir / "config.json").read_bytes() == b'{"model_type":"whisper"}'
-    assert (out_dir / "weights.safetensors").read_bytes() == b"SAFETENSORS_STUB"
+    assert (out_dir / "weights.safetensors").read_bytes() == valid_safetensors
     assert not (out_dir.parent / "escape.txt").exists()
     assert any(u.startswith("https://hf-mirror.com/") for u in requests_seen)
+    assert any(int(ev.get("total_bytes") or 0) > 0 for ev in events)
     assert importlib.import_module("json") is json
 
 
@@ -779,3 +784,310 @@ def test_r2_p1_03_multi_paragraph_numeric_retrieval_includes_noon_readings(
     assert session["scope"]["refused"] is False
     assert "8°C" in str(session["answer_zh"])
     assert "9°C" in str(session["answer_zh"])
+
+
+def test_r2_p1_04_p1_07_whisper_redirect_security_integrity_budget_and_runtime_honesty(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import builtins
+    import importlib.util
+    import json
+    import struct
+    import time
+    import urllib.error
+    import urllib.request
+
+    from youtube_intel.workspace_intelligence_hub import (
+        _StrictHttpsRedirectHandler,
+        _validate_whisper_model_dir,
+    )
+
+    # 1. Strict HTTPS redirect handler blocks HTTP downgrade, loopback, and >5 hops
+    handler = _StrictHttpsRedirectHandler()
+    req0 = urllib.request.Request("https://huggingface.co/api/models/test/m", method="GET")
+    with pytest.raises(urllib.error.URLError):
+        handler.redirect_request(
+            req0, None, 302, "Found", {}, "http://cdn.example.com/weights.npz"
+        )
+    with pytest.raises(urllib.error.URLError):
+        handler.redirect_request(
+            req0, None, 302, "Found", {}, "https://127.0.0.1/weights.npz"
+        )
+    req_hops = urllib.request.Request("https://huggingface.co/a", method="GET")
+    setattr(req_hops, "_whisper_redirect_hops", 5)
+    with pytest.raises(urllib.error.URLError):
+        handler.redirect_request(
+            req_hops, None, 302, "Found", {}, "https://cdn-lfs.huggingface.co/weights.npz"
+        )
+
+    # 2. Container validator rejects truncated NPZ / truncated safetensors & accepts valid containers
+    bad_dir = tmp_path / "bad_npz"
+    bad_dir.mkdir()
+    (bad_dir / "config.json").write_text('{"model_type":"whisper"}', encoding="utf-8")
+    (bad_dir / "weights.npz").write_bytes(b"PK\x03\x04TRUNCATED_NOT_A_VALID_ZIP")
+    assert _validate_whisper_model_dir(bad_dir) is False
+
+    good_dir = tmp_path / "good_npz"
+    good_dir.mkdir()
+    (good_dir / "config.json").write_text('{"model_type":"whisper"}', encoding="utf-8")
+    with zipfile.ZipFile(good_dir / "weights.npz", "w") as zf:
+        zf.writestr("layer.npy", b"\x93NUMPY\x01\x00")
+    assert _validate_whisper_model_dir(good_dir) is True
+
+    # 3. _download_hf_repo_via_urllib rejects Content-Length mismatch & repo file count budget
+    env = _build_env(tmp_path / "dl_env", monkeypatch)
+    hub = env["hub"]
+    real_import = builtins.__import__
+
+    def _no_hf(name: str, *args: object, **kwargs: object):
+        if name == "huggingface_hub" or name.startswith("huggingface_hub."):
+            raise ModuleNotFoundError("No module named 'huggingface_hub'")
+        return real_import(name, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(builtins, "__import__", _no_hf)
+
+    class _TruncatedResp:
+        def __init__(self, body: bytes, declared_len: int, url: str) -> None:
+            self._buf = io.BytesIO(body)
+            self._url = url
+            self.headers = {"Content-Length": str(declared_len)}
+
+        def read(self, n: int = -1) -> bytes:
+            return self._buf.read(n)
+
+        def geturl(self) -> str:
+            return self._url
+
+        def __enter__(self) -> _TruncatedResp:
+            return self
+
+        def __exit__(self, *_a: object) -> None:
+            return None
+
+    class _TruncatedOpener:
+        def open(self, req: object, timeout: float = 30.0) -> _TruncatedResp:
+            del timeout
+            url = req.full_url if hasattr(req, "full_url") else str(req)  # type: ignore[union-attr]
+            if "/api/models/" in url:
+                payload = json.dumps(
+                    {"siblings": [{"rfilename": "config.json"}, {"rfilename": "weights.npz"}]}
+                ).encode("utf-8")
+                return _TruncatedResp(payload, len(payload), url)
+            if url.endswith("config.json"):
+                b = b'{"model_type":"whisper"}'
+                return _TruncatedResp(b, len(b), url)
+            # Declare 400 bytes, deliver truncated NPZ bytes
+            return _TruncatedResp(b"PK\x03\x04SHORT", 400, url)
+
+    monkeypatch.setattr(hub, "_build_whisper_https_opener", lambda: _TruncatedOpener())
+    with pytest.raises(RuntimeError):
+        hub._default_whisper_download(
+            "mlx-community/whisper-small-mlx", "small-mlx", "cn_mirror", lambda _p: None
+        )
+    assert not (hub._project_root / ".local-transcription" / "model.json").exists()
+    assert not (hub._project_root / ".local-transcription" / "models" / "small-mlx").exists()
+
+    # 4. File count > 32 rejected
+    class _TooManyFilesOpener:
+        def open(self, req: object, timeout: float = 30.0) -> _TruncatedResp:
+            del timeout
+            url = req.full_url if hasattr(req, "full_url") else str(req)  # type: ignore[union-attr]
+            siblings = [{"rfilename": "config.json"}, {"rfilename": "weights.npz"}] + [
+                {"rfilename": f"extra_{i}.json"} for i in range(40)
+            ]
+            payload = json.dumps({"siblings": siblings}).encode("utf-8")
+            return _TruncatedResp(payload, len(payload), url)
+
+    monkeypatch.setattr(hub, "_build_whisper_https_opener", lambda: _TooManyFilesOpener())
+    with pytest.raises(RuntimeError):
+        hub._default_whisper_download(
+            "mlx-community/whisper-small-mlx", "small-mlx", "cn_mirror", lambda _p: None
+        )
+
+    # 5. Valid downloaded weights without mlx_whisper runtime MUST stay not-ready & report runtime_missing
+    orig_find_spec = importlib.util.find_spec
+    monkeypatch.setattr(
+        importlib.util,
+        "find_spec",
+        lambda name, *a, **kw: None if name == "mlx_whisper" else orig_find_spec(name, *a, **kw),
+    )
+
+    def _valid_runner(_model_id: str, slug: str, _mirror: str, _report: object) -> Path:
+        dest = hub._project_root / ".local-transcription" / "models" / slug
+        dest.mkdir(parents=True, exist_ok=True)
+        (dest / "config.json").write_text('{"model_type":"whisper"}', encoding="utf-8")
+        (dest / "weights.safetensors").write_bytes(struct.pack("<Q", 2) + b"{}")
+        return dest
+
+    hub2 = _build_env(tmp_path / "no_runtime_env", monkeypatch)["hub"]
+    hub2._whisper_download_runner = _valid_runner
+    hub2.start_whisper_download("mlx-community/whisper-small-mlx", mirror="cn_mirror")
+    st: dict[str, object] = {}
+    for _ in range(50):
+        st = hub2.get_whisper_download_status()
+        if st["state"] in {"runtime_missing", "succeeded", "failed"}:
+            break
+        time.sleep(0.02)
+    assert st["state"] == "runtime_missing"
+    assert hub2.has_media_transcriber() is False
+    settings = hub2.get_settings()
+    assert settings["whisper_weights_ready"] is True
+    assert settings["whisper_runtime_installed"] is False
+    assert settings["local_mlx_Whisper_ready"] is False
+
+
+def test_r2_p1_05_server_side_cancel_prevents_qa_and_visual_persistence(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import subprocess
+    import threading
+    from http import HTTPStatus
+
+    from youtube_intel.local_api import ApiError
+    from youtube_intel.offline_transcription import media_tool
+
+    started = threading.Event()
+    proceed = threading.Event()
+
+    def _slow_qa(*, system_prompt: str, user_prompt: str, **_kw: object) -> tuple[dict[str, object], str, str]:
+        del system_prompt, user_prompt
+        started.set()
+        proceed.wait(timeout=3.0)
+        return (
+            {
+                "answerable": True,
+                "answer_zh": "上午温差为 8°C [E1]。",
+                "key_takeaways_zh": ["上午相差 8°C [E1]"],
+                "action_items_zh": [],
+                "citations": [{"ref": "E1", "note_zh": "上午 8°C"}],
+            },
+            "ollama",
+            "qwen3.5:9b",
+        )
+
+    env = _build_env(tmp_path, monkeypatch, completer=_StubCompleter(_slow_qa))
+    hub = env["hub"]
+    fast_app = env["fast_app"]
+    provider = LocalContentProvider(env["repo"], env["data_root"], now=lambda: NOW)
+    b1 = "上午十点树荫 24°C，日照 32°C，两者相差 8°C。".encode("utf-8")
+    provider.import_stream("note.md", io.BytesIO(b1), len(b1))
+
+    result_box: dict[str, object] = {}
+
+    def _run_qa() -> None:
+        try:
+            result_box["res"] = fast_app.handle(
+                "POST",
+                "/api/v1/workspace-ai/research/ask",
+                json.dumps(
+                    {
+                        "question": "CANCEL_SENTINEL_QUESTION 上午温差是多少？",
+                        "client_request_id": "qa-cancel-r2-1",
+                    }
+                ).encode("utf-8"),
+            )
+        except Exception as exc:  # noqa: BLE001
+            result_box["exc"] = exc
+
+    import json
+
+    t = threading.Thread(target=_run_qa)
+    t.start()
+    assert started.wait(timeout=2.0)
+    c_status, c_body = fast_app.handle(
+        "POST",
+        "/api/v1/workspace-ai/requests/qa-cancel-r2-1/cancel",
+        b"{}",
+    )
+    assert c_status == HTTPStatus.OK
+    assert c_body["cancelled"] is True
+    proceed.set()
+    t.join(timeout=3.0)
+
+    status, err_body = result_box["res"]  # type: ignore[misc]
+    assert status == HTTPStatus.CONFLICT
+    assert err_body["error"]["code"] == "REQUEST_CANCELLED"  # type: ignore[index]
+    assert hub.list_research_sessions()["sessions"] == []
+
+    _, zip_bytes, _, _ = hub.build_obsidian_vault_zip(scope="all")
+    with zipfile.ZipFile(io.BytesIO(zip_bytes), "r") as zf:
+        assert not any("CANCEL_SENTINEL" in name for name in zf.namelist())
+        for name in zf.namelist():
+            if name.endswith(".md"):
+                assert "CANCEL_SENTINEL_QUESTION" not in zf.read(name).decode("utf-8")
+
+    # Visual keyframe cancellation leaves zero DB rows and zero staging/generation artifacts
+    ffmpeg = media_tool("ffmpeg")
+    if ffmpeg is not None:
+        mp4 = tmp_path / "cancel-vis.mp4"
+        subprocess.run(
+            [
+                ffmpeg,
+                "-y",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=s=320x240:d=2",
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+                str(mp4),
+            ],
+            check=True,
+        )
+        raw_mp4 = mp4.read_bytes()
+        imp = provider.import_stream("cancel-vis.mp4", io.BytesIO(raw_mp4), len(raw_mp4))
+        v_started = threading.Event()
+        v_proceed = threading.Event()
+
+        def _slow_vis(*, image_paths: list[Path], **_kw: object):
+            v_started.set()
+            v_proceed.wait(timeout=3.0)
+            return (
+                {
+                    "visual_summary_zh": "测试画面",
+                    "visual_takeaways_zh": ["测试"],
+                    "frames": [
+                        {
+                            "frame_index": 1,
+                            "frame_kind": "CHART",
+                            "has_visual_info": True,
+                            "title_zh": "不应落库",
+                            "visual_detail_zh": "不应落库",
+                        }
+                        for _ in image_paths
+                    ],
+                },
+                "ollama",
+                "qwen3.5:9b",
+            )
+
+        monkeypatch.setattr(hub, "_complete_vision_json", _slow_vis)
+        v_box: dict[str, object] = {}
+
+        def _run_vis() -> None:
+            try:
+                hub.analyze_video_keyframes(
+                    imp.content_id, client_request_id="vis-cancel-r2-1"
+                )
+            except ApiError as exc:
+                v_box["err"] = exc
+
+        vt = threading.Thread(target=_run_vis)
+        vt.start()
+        assert v_started.wait(timeout=3.0)
+        hub.cancel_client_request("vis-cancel-r2-1")
+        v_proceed.set()
+        vt.join(timeout=3.0)
+
+        assert isinstance(v_box.get("err"), ApiError)
+        assert v_box["err"].code == "REQUEST_CANCELLED"
+        assert hub.get_video_visual_analysis(imp.content_id) is None
+        kf_root = hub._project_root / ".workspace-ai" / "keyframes"
+        leftover_jpgs = list(kf_root.rglob("*.jpg")) if kf_root.exists() else []
+        assert leftover_jpgs == []

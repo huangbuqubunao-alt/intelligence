@@ -467,6 +467,8 @@ export type WorkspaceAiSettings = {
   cloud_model: string;
   cloud_key_configured: boolean;
   local_mlx_Whisper_ready?: boolean;
+  whisper_runtime_installed?: boolean;
+  whisper_weights_ready?: boolean;
   active_whisper_slug?: string | null;
   curated_ollama_models?: CuratedOllamaModel[];
   curated_whisper_models?: CuratedWhisperModel[];
@@ -1218,6 +1220,12 @@ export function readWorkspaceAiSettings(raw: unknown): WorkspaceAiSettings | nul
     cloud_key_configured: Boolean(raw.cloud_key_configured),
     ...(typeof raw.local_mlx_Whisper_ready === "boolean"
       ? { local_mlx_Whisper_ready: raw.local_mlx_Whisper_ready }
+      : {}),
+    ...(typeof raw.whisper_runtime_installed === "boolean"
+      ? { whisper_runtime_installed: raw.whisper_runtime_installed }
+      : {}),
+    ...(typeof raw.whisper_weights_ready === "boolean"
+      ? { whisper_weights_ready: raw.whisper_weights_ready }
       : {}),
     ...(typeof raw.active_whisper_slug === "string"
       ? { active_whisper_slug: raw.active_whisper_slug }
@@ -2832,6 +2840,29 @@ function useElapsedSeconds(active: boolean): number {
   return elapsed;
 }
 
+function generateClientRequestId(prefix: string): string {
+  const rand =
+    typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+      ? crypto.randomUUID().replace(/-/g, "").slice(0, 16)
+      : `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+  return `${prefix}-${rand}`;
+}
+
+function fireAndForgetRequestCancel(requestId: string | null | undefined) {
+  const clean = (requestId ?? "").trim();
+  if (!clean) return;
+  try {
+    void fetch(`/api/v1/workspace-ai/requests/${encodeURIComponent(clean)}/cancel`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: "{}",
+      keepalive: true,
+    }).catch(() => {});
+  } catch {
+    // ignore background cancellation errors
+  }
+}
+
 export function WorkspaceVisualKeyframePanel({
   videoId,
   isLocalVideo,
@@ -2865,9 +2896,12 @@ export function WorkspaceVisualKeyframePanel({
   const returnFocusRef = useRef<HTMLElement | null>(null);
   const prevActiveIndexRef = useRef<number | null>(null);
   const visualAbortRef = useRef<AbortController | null>(null);
+  const visualRequestIdRef = useRef<string | null>(null);
   const elapsedSeconds = useElapsedSeconds(busy);
 
   useEffect(() => () => {
+    fireAndForgetRequestCancel(visualRequestIdRef.current);
+    visualRequestIdRef.current = null;
     visualAbortRef.current?.abort();
   }, []);
 
@@ -2964,9 +2998,12 @@ export function WorkspaceVisualKeyframePanel({
 
   const runVisualAnalysis = async () => {
     if (busy || ffmpegAvailable === false) return;
+    fireAndForgetRequestCancel(visualRequestIdRef.current);
     visualAbortRef.current?.abort();
     const controller = new AbortController();
+    const reqId = generateClientRequestId("vis");
     visualAbortRef.current = controller;
+    visualRequestIdRef.current = reqId;
     setBusy(true);
     setStatusNotice(null);
     setError(null);
@@ -2974,7 +3011,7 @@ export function WorkspaceVisualKeyframePanel({
     try {
       const res = await post<{ analysis?: unknown }>(
         `/workspace-ai/videos/${encodeURIComponent(videoId)}/visual-analysis`,
-        {},
+        { client_request_id: reqId },
         { signal: controller.signal },
       );
       const parsed = readVideoVisualAnalysis(res?.analysis);
@@ -2983,7 +3020,10 @@ export function WorkspaceVisualKeyframePanel({
       }
       onCompleted();
     } catch (err) {
-      if (err instanceof DOMException && err.name === "AbortError") {
+      if (
+        (err instanceof DOMException && err.name === "AbortError") ||
+        (err instanceof ApiRequestError && err.code === "REQUEST_CANCELLED")
+      ) {
         setStatusNotice(zh ? "已取消本次关键画面分析。" : "Visual analysis cancelled.");
         return;
       }
@@ -3042,11 +3082,17 @@ export function WorkspaceVisualKeyframePanel({
       if (visualAbortRef.current === controller) {
         visualAbortRef.current = null;
       }
+      if (visualRequestIdRef.current === reqId) {
+        visualRequestIdRef.current = null;
+      }
       setBusy(false);
     }
   };
 
   const cancelVisualAnalysis = () => {
+    const activeReqId = visualRequestIdRef.current;
+    visualRequestIdRef.current = null;
+    fireAndForgetRequestCancel(activeReqId);
     visualAbortRef.current?.abort();
   };
 
@@ -3834,9 +3880,12 @@ export function WorkspaceAiResearchPanel({
   const [sessionMutatingId, setSessionMutatingId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const researchAbortRef = useRef<AbortController | null>(null);
+  const researchRequestIdRef = useRef<string | null>(null);
   const askElapsedSeconds = useElapsedSeconds(busy);
 
   useEffect(() => () => {
+    fireAndForgetRequestCancel(researchRequestIdRef.current);
+    researchRequestIdRef.current = null;
     researchAbortRef.current?.abort();
   }, []);
   const [copied, setCopied] = useState(false);
@@ -4153,14 +4202,20 @@ export function WorkspaceAiResearchPanel({
     if (expandAll) {
       resetAllScopes();
     }
+    fireAndForgetRequestCancel(researchRequestIdRef.current);
     researchAbortRef.current?.abort();
     const controller = new AbortController();
+    const reqId = generateClientRequestId("qa");
     researchAbortRef.current = controller;
+    researchRequestIdRef.current = reqId;
     setBusy(true);
     setAskStatusNotice(null);
     setError(null);
     try {
-      const payload: Record<string, unknown> = { question: clean };
+      const payload: Record<string, unknown> = {
+        question: clean,
+        client_request_id: reqId,
+      };
       if (!expandAll) {
         if (selectedVideoIds.length > 0) {
           payload.video_ids = selectedVideoIds;
@@ -4186,7 +4241,10 @@ export function WorkspaceAiResearchPanel({
       );
       setQuestionInput("");
     } catch (err) {
-      if (err instanceof DOMException && err.name === "AbortError") {
+      if (
+        (err instanceof DOMException && err.name === "AbortError") ||
+        (err instanceof ApiRequestError && err.code === "REQUEST_CANCELLED")
+      ) {
         setAskStatusNotice(zh ? "已取消本次跨来源提问。" : "Research query cancelled.");
         return;
       }
@@ -4212,11 +4270,17 @@ export function WorkspaceAiResearchPanel({
       if (researchAbortRef.current === controller) {
         researchAbortRef.current = null;
       }
+      if (researchRequestIdRef.current === reqId) {
+        researchRequestIdRef.current = null;
+      }
       setBusy(false);
     }
   };
 
   const cancelAsk = () => {
+    const activeReqId = researchRequestIdRef.current;
+    researchRequestIdRef.current = null;
+    fireAndForgetRequestCancel(activeReqId);
     researchAbortRef.current?.abort();
   };
 
@@ -5739,6 +5803,8 @@ type WhisperDownloadProgress = {
   current_file: string;
   completed_files: number;
   total_files: number;
+  completed_bytes?: number;
+  total_bytes?: number;
   percent: number;
   error: string | null;
 };
@@ -7087,13 +7153,25 @@ export function WorkspaceAiSettingsPanel({
   );
 }
 
+function formatByteSize(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return "0 MB";
+  const mb = bytes / (1024 * 1024);
+  if (mb >= 100) return `${Math.round(mb)} MB`;
+  if (mb >= 1) return `${mb.toFixed(1)} MB`;
+  return `${Math.max(1, Math.round(bytes / 1024))} KB`;
+}
+
 export function WhisperQuickDownloadPanel({
   ready,
+  runtimeInstalled,
+  weightsReady,
   activeSlug,
   catalog,
   onReady,
 }: {
   ready?: boolean;
+  runtimeInstalled?: boolean;
+  weightsReady?: boolean;
   activeSlug?: string | null;
   catalog?: CuratedWhisperModel[];
   onReady?: () => void;
@@ -7105,6 +7183,7 @@ export function WhisperQuickDownloadPanel({
   const [status, setStatus] = useState<WhisperDownloadProgress | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [doneMsg, setDoneMsg] = useState<string | null>(null);
+  const [runtimeWarning, setRuntimeWarning] = useState<string | null>(null);
 
   useEffect(() => {
     const syncScroll = () => {
@@ -7120,6 +7199,36 @@ export function WhisperQuickDownloadPanel({
   }, []);
 
   useEffect(() => {
+    let cancelled = false;
+    void (async () => {
+      try {
+        const current = await api<WhisperDownloadProgress>("/workspace-ai/whisper/download-status");
+        if (cancelled || !current) return;
+        if (current.state === "downloading" || current.state === "verifying") {
+          setStatus(current);
+        } else if (current.state === "runtime_missing") {
+          setStatus(current);
+          setRuntimeWarning(
+            current.error ||
+              (zh
+                ? "模型权重已校验保存，但当前 Python 环境缺少 mlx-whisper 运行时，暂不可直接转写本地音视频。"
+                : "Model weights saved, but the mlx-whisper runtime is missing in the current environment."),
+          );
+        } else if (current.state === "failed" && current.error) {
+          setStatus(current);
+          setError(current.error);
+        }
+      } catch {
+        // ignore initial status fetch failures
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  useEffect(() => {
     if (!status || !["downloading", "verifying"].includes(status.state)) return;
     let active = true;
     const timer = setTimeout(async () => {
@@ -7128,10 +7237,19 @@ export function WhisperQuickDownloadPanel({
         if (!active) return;
         setStatus(next);
         if (next.state === "succeeded") {
+          setRuntimeWarning(null);
           setDoneMsg(
             zh
               ? `✅ 已下载并自动配置 ${next.slug}，现在可直接转写无字幕本地音视频。`
               : `✅ Downloaded and configured ${next.slug}. Ready for offline transcription.`,
+          );
+          onReady?.();
+        } else if (next.state === "runtime_missing") {
+          setRuntimeWarning(
+            next.error ||
+              (zh
+                ? "模型权重已校验保存，但当前 Python 环境缺少 mlx-whisper 运行时，暂不可直接转写本地音视频。"
+                : "Model weights saved, but mlx-whisper runtime is not installed."),
           );
           onReady?.();
         } else if (next.state === "failed" && next.error) {
@@ -7151,6 +7269,7 @@ export function WhisperQuickDownloadPanel({
   const startDownload = async (modelId: string) => {
     setError(null);
     setDoneMsg(null);
+    setRuntimeWarning(null);
     try {
       const next = await post<WhisperDownloadProgress>("/workspace-ai/whisper/download", {
         model_id: modelId,
@@ -7170,6 +7289,10 @@ export function WhisperQuickDownloadPanel({
 
   const models = catalog && catalog.length > 0 ? catalog : DEFAULT_CURATED_WHISPER;
   const isBusy = Boolean(status && ["downloading", "verifying"].includes(status.state));
+  const showRuntimeMissingBadge =
+    !ready &&
+    (status?.state === "runtime_missing" ||
+      (weightsReady === true && runtimeInstalled === false));
 
   return (
     <section
@@ -7188,9 +7311,13 @@ export function WhisperQuickDownloadPanel({
             ? zh
               ? `✅ 已就绪${activeSlug ? ` · ${activeSlug}` : ""}`
               : `✅ Ready${activeSlug ? ` · ${activeSlug}` : ""}`
-            : zh
-              ? "未安装（仅无字幕本地音视频需要）"
-              : "Not installed (only for uncaptioned local media)"}
+            : showRuntimeMissingBadge
+              ? zh
+                ? `⚠️ 缺少运行时（仅已存权重${activeSlug ? ` · ${activeSlug}` : ""}）`
+                : `⚠️ Missing mlx-whisper runtime (weights only${activeSlug ? ` · ${activeSlug}` : ""})`
+              : zh
+                ? "未安装（仅无字幕本地音视频需要）"
+                : "Not installed (only for uncaptioned local media)"}
         </span>
       </div>
       <p className="hint">
@@ -7272,6 +7399,9 @@ export function WhisperQuickDownloadPanel({
               {status.total_files > 0
                 ? ` (${status.completed_files}/${status.total_files})`
                 : ""}
+              {(status.total_bytes ?? 0) > 0
+                ? ` · ${formatByteSize(status.completed_bytes ?? 0)} / ${formatByteSize(status.total_bytes ?? 0)}`
+                : ""}
             </span>
             <span className="tabular-nums">{status.percent}%</span>
           </div>
@@ -7281,6 +7411,11 @@ export function WhisperQuickDownloadPanel({
         </div>
       ) : null}
 
+      {runtimeWarning ? (
+        <p className="form-notice-muted" role="alert">
+          {runtimeWarning}
+        </p>
+      ) : null}
       {doneMsg ? <p role="status">{doneMsg}</p> : null}
       {error ? (
         <p className="form-error" role="alert">

@@ -5,6 +5,7 @@ import { ReaderPersonalNoteCard } from "./ReaderPersonalNoteCard";
 import { UiLanguageProvider } from "./uiLanguage";
 import {
   exportObsidianVaultBundle,
+  WhisperQuickDownloadPanel,
   WorkspaceAiResearchPanel,
   WorkspaceVisualKeyframePanel,
 } from "./WorkspaceAiWidgets";
@@ -127,6 +128,32 @@ describe("UX Audit Remediation (2026-11-30 Chrome User Trial)", () => {
     expect(merged).toContain("## 午间组");
     expect(merged).toContain("- [ ] 午间专有记录");
     expect(merged.match(/- \[ \] 各组校准/g)).toHaveLength(2);
+
+    // Also verify diverging branches where remote only has ## 上午组 and local only has ## 午间组
+    cleanup();
+    savePersonalNote("vid-heading-diverge", { text: "公共标题", tags: [] });
+    const divergeRender = render(
+      <UiLanguageProvider>
+        <ReaderPersonalNoteCard videoId="vid-heading-diverge" />
+      </UiLanguageProvider>,
+    );
+    const ta2 = divergeRender.getByLabelText("我的思考与批注内容") as HTMLTextAreaElement;
+    fireEvent.change(ta2, { target: { value: "公共标题\n## 午间组\n- [ ] 各组校准" } });
+    savePersonalNote("vid-heading-diverge", {
+      text: "公共标题\n## 上午组\n- [ ] 各组校准",
+      tags: [],
+    });
+    window.dispatchEvent(new StorageEvent("storage", { key: "yia.personal-notes.v1" }));
+    divergeRender.rerender(
+      <UiLanguageProvider>
+        <ReaderPersonalNoteCard videoId="vid-heading-diverge" />
+      </UiLanguageProvider>,
+    );
+    fireEvent.click(divergeRender.getByRole("button", { name: "合并并保留两边" }));
+    const divergedMerged = readPersonalNote("vid-heading-diverge")?.text ?? "";
+    expect(divergedMerged).toContain("## 上午组");
+    expect(divergedMerged).toContain("## 午间组");
+    expect(divergedMerged.match(/- \[ \] 各组校准/g)).toHaveLength(2);
   });
 
   it("P1-03: exportObsidianVaultBundle sends local personal_notes via POST so Obsidian vault ZIP includes user notes & todos", async () => {
@@ -317,7 +344,9 @@ describe("UX Audit Remediation (2026-11-30 Chrome User Trial)", () => {
     expect(screen.queryByText(/请使用当前启动器重新打开/)).toBeNull();
   });
 
-  it("P2-04: shows Cancel button while asking across sources and aborts request cleanly", async () => {
+  it("P2-04 & R2 P1-05: shows Cancel button while asking across sources, aborts request, and notifies server cancellation", async () => {
+    const cancelCalls: string[] = [];
+    let sentClientRequestId = "";
     vi.stubGlobal(
       "fetch",
       vi.fn((input: string, init?: RequestInit) => {
@@ -342,11 +371,17 @@ describe("UX Audit Remediation (2026-11-30 Chrome User Trial)", () => {
           });
         }
         if (input.endsWith("/workspace-ai/research/ask")) {
+          const parsed = JSON.parse(String(init?.body ?? "{}"));
+          sentClientRequestId = String(parsed.client_request_id ?? "");
           return new Promise<Response>((_resolve, reject) => {
             init?.signal?.addEventListener("abort", () => {
               reject(new DOMException("Aborted", "AbortError"));
             });
           });
+        }
+        if (input.includes("/workspace-ai/requests/") && input.endsWith("/cancel")) {
+          cancelCalls.push(input);
+          return okJson({ cancelled: true });
         }
         return okJson({});
       }),
@@ -366,6 +401,48 @@ describe("UX Audit Remediation (2026-11-30 Chrome User Trial)", () => {
     const cancelBtn = await screen.findByRole("button", { name: "取消" });
     fireEvent.click(cancelBtn);
     expect(await screen.findByText("已取消本次跨来源提问。")).toBeTruthy();
+    expect(sentClientRequestId).toMatch(/^qa-/);
+    expect(cancelCalls.some((u) => u.includes(sentClientRequestId))).toBe(true);
+  });
+
+  it("R2 P1-04 & P2-04b: WhisperQuickDownloadPanel syncs live progress on mount and reports missing runtime honestly", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((input: string) => {
+        if (input.endsWith("/workspace-ai/whisper/download-status")) {
+          return okJson({
+            state: "runtime_missing",
+            model_id: "mlx-community/whisper-small-mlx",
+            slug: "whisper-small-mlx",
+            mirror: "cn_mirror",
+            mirror_used: "https://hf-mirror.com",
+            current_file: "权重已校验保存，但缺少 mlx-whisper 运行时",
+            completed_files: 3,
+            total_files: 3,
+            completed_bytes: 1024,
+            total_bytes: 1024,
+            percent: 100,
+            error: "语音模型权重已完整保存，但当前 Python 环境缺少 mlx-whisper 运行时，暂不可直接转写本地音视频。",
+          });
+        }
+        return okJson({});
+      }),
+    );
+
+    render(
+      <UiLanguageProvider>
+        <WhisperQuickDownloadPanel
+          ready={false}
+          runtimeInstalled={false}
+          weightsReady={true}
+          activeSlug="whisper-small-mlx"
+        />
+      </UiLanguageProvider>,
+    );
+
+    expect(await screen.findByText(/缺少运行时（仅已存权重/)).toBeTruthy();
+    expect(screen.queryByText(/✅ 已就绪/)).toBeNull();
+    expect(screen.getByRole("alert").textContent).toContain("缺少 mlx-whisper 运行时");
   });
 
   it("P2-06 & P2-07: Home shows personal study momentum even without Intelligence cards, and cross-tab storage triggers library reload", async () => {
