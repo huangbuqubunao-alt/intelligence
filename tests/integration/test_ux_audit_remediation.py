@@ -1475,6 +1475,68 @@ def test_r3_p1_01_and_p1_02_grounding_precision_and_recall(
                 {"ref": e_noon, "note_zh": "午间 9°C"},
                 {"ref": e_morning, "note_zh": "上午 8°C"},
             ]
+        elif mode == "multi_timing_correct":
+            ans = (
+                f"上午、午间的温差分别为 8°C、9°C [{e_morning}][{e_noon}]。"
+                f"单日两个配对不足以论证因果效应 [{e_causal}]。"
+            )
+            cites = [
+                {"ref": e_morning, "note_zh": "上午 8°C"},
+                {"ref": e_noon, "note_zh": "午间 9°C"},
+                {"ref": e_causal, "note_zh": "不足以论证因果效应"},
+            ]
+        elif mode == "multi_timing_swapped":
+            ans = (
+                f"上午、午间的温差分别为 9°C、8°C [{e_morning}][{e_noon}]。"
+                f"单日两个配对不足以论证因果效应 [{e_causal}]。"
+            )
+            cites = [
+                {"ref": e_morning, "note_zh": "上午 8°C"},
+                {"ref": e_noon, "note_zh": "午间 9°C"},
+                {"ref": e_causal, "note_zh": "不足以论证因果效应"},
+            ]
+        elif mode == "paired_correct":
+            ans = (
+                f"午间树荫和日照分别为 26°C 和 35°C [{e_noon}]。"
+                f"上午温差为 8°C [{e_morning}]。"
+                f"单日两个配对不足以论证因果效应 [{e_causal}]。"
+            )
+            cites = [
+                {"ref": e_noon, "note_zh": "午间 26°C/35°C"},
+                {"ref": e_morning, "note_zh": "上午 8°C"},
+                {"ref": e_causal, "note_zh": "不足以论证因果效应"},
+            ]
+        elif mode == "paired_reversed":
+            ans = (
+                f"午间树荫和日照分别为 35°C 和 26°C [{e_noon}]。"
+                f"上午温差为 8°C [{e_morning}]。"
+            )
+            cites = [
+                {"ref": e_noon, "note_zh": "午间 26°C/35°C"},
+                {"ref": e_morning, "note_zh": "上午 8°C"},
+            ]
+        elif mode == "e6_sibling_clause_and_jinyibu":
+            ans = (
+                f"上午十点铺装与树荫处温差为 8°C [{e_morning}]。"
+                f"午间十二点，B 组测得铺装与树荫处表面温差进一步扩大至 9°C，仍然是日照处更热 [{e_noon}]。"
+                f"单日两个配对不足以论证因果效应 [{e_causal}]。"
+            )
+            cites = [
+                {"ref": e_morning, "note_zh": "上午 8°C"},
+                {"ref": e_noon, "note_zh": "午间 9°C"},
+                {"ref": e_causal, "note_zh": "不足以论证因果效应"},
+            ]
+        elif mode == "e6_parens_and_comma":
+            ans = (
+                f"上午温差为 8°C [{e_morning}]。"
+                f"午间温差为 9°C（树荫 26°C、日照铺装 35°C），仍然是日照处更热 [{e_noon}]。"
+                f"单日两个配对不足以论证因果效应 [{e_causal}]。"
+            )
+            cites = [
+                {"ref": e_morning, "note_zh": "上午 8°C"},
+                {"ref": e_noon, "note_zh": "午间 9°C"},
+                {"ref": e_causal, "note_zh": "不足以论证因果效应"},
+            ]
         elif mode == "wrong_unit_meter":
             ans = f"上午温差为 8 米 [{e_morning}]。午间温差为 9°C [{e_noon}]。"
             cites = [
@@ -1528,12 +1590,15 @@ def test_r3_p1_01_and_p1_02_grounding_precision_and_recall(
     provider.import_stream("温度记录-复测备忘.txt", io.BytesIO(doc_noon), len(doc_noon))
     question = "上午和午间的温差分别是多少？能直接推断因果关系吗？"
 
-    # Recall: valid layouts (including unpunctuated single-sentence multi-fact & live-Ollama paraphrases) MUST preserve 8°C, 9°C, and causal caveat
+    # Recall: valid layouts (including unpunctuated single-sentence multi-fact, parallel `分别` & live-Ollama paraphrases) MUST preserve expected readings and causal caveat
     for layout_mode in (
         "per_clause",
         "per_sentence",
         "single_sentence_multi_fact_valid",
         "ollama_paraphrase_recall",
+        "multi_timing_correct",
+        "e6_sibling_clause_and_jinyibu",
+        "e6_parens_and_comma",
     ):
         current_case["mode"] = layout_mode
         res = hub.ask_research_question({"question": question})
@@ -1543,19 +1608,29 @@ def test_r3_p1_01_and_p1_02_grounding_precision_and_recall(
         assert "9°C" in sess["answer_zh"]
         assert "因果效应" in sess["answer_zh"]
 
-    # Swapped morning/noon subject attribution MUST be completely pruned without writing swapped facts
-    current_case["mode"] = "wrong_subject"
-    swapped_res = hub.ask_research_question({"question": question})["session"]
-    assert "8°C" not in swapped_res["answer_zh"]
-    assert "9°C" not in swapped_res["answer_zh"]
-    assert "因果效应" in swapped_res["answer_zh"]
+    current_case["mode"] = "paired_correct"
+    paired_res = hub.ask_research_question({"question": question})["session"]
+    assert paired_res["refused"] is False
+    assert "26°C" in paired_res["answer_zh"]
+    assert "35°C" in paired_res["answer_zh"]
+    assert "8°C" in paired_res["answer_zh"]
+    assert "因果效应" in paired_res["answer_zh"]
 
-    # Swapped inner temperatures (树荫 35°C / 日照 26°C) in multi-fact sentence MUST be pruned while 8°C survives
-    current_case["mode"] = "single_sentence_multi_fact_swapped"
-    swapped_mf_res = hub.ask_research_question({"question": question})["session"]
-    assert "35°C" not in swapped_mf_res["answer_zh"]
-    assert "26°C" not in swapped_mf_res["answer_zh"]
-    assert "8°C" in swapped_mf_res["answer_zh"]
+    # Swapped parallel timing (`上午、午间分别为 9°C、8°C`) & morning/noon swap MUST be completely pruned
+    for swap_mode in ("wrong_subject", "multi_timing_swapped"):
+        current_case["mode"] = swap_mode
+        swapped_res = hub.ask_research_question({"question": question})["session"]
+        assert "8°C" not in swapped_res["answer_zh"]
+        assert "9°C" not in swapped_res["answer_zh"]
+        assert "因果效应" in swapped_res["answer_zh"]
+
+    # Swapped inner temperatures (`树荫 35°C / 日照 26°C`) MUST be pruned while 8°C survives
+    for inner_swap_mode in ("single_sentence_multi_fact_swapped", "paired_reversed"):
+        current_case["mode"] = inner_swap_mode
+        swapped_mf_res = hub.ask_research_question({"question": question})["session"]
+        assert "35°C" not in swapped_mf_res["answer_zh"]
+        assert "26°C" not in swapped_mf_res["answer_zh"]
+        assert "8°C" in swapped_mf_res["answer_zh"]
 
     # Precision: unsupported piggyback assertions, causal inversions & wrong units MUST be pruned
     for bad_mode, forbidden_terms in (
@@ -1779,13 +1854,104 @@ def test_r3_p1_03b_scoped_obsidian_bundle_filters_research_qa_sessions(
                 ),
             ),
         )
+        wconn.execute(
+            """
+            INSERT INTO research_qa_sessions (
+                session_id, question, answer_zh, key_takeaways_json,
+                action_items_json, citations_json, video_count,
+                provider, model, obsidian_markdown, created_at, scope_json
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                "qa-r5-repeated-cover-must",
+                "R5_REPEATED_COVER_MUST",
+                "来源外研究记录为 PRIVATE_17C [E1]。",
+                "[]",
+                "[]",
+                json.dumps([{"video_id": must_imp.content_id, "video_title": "must.md"}]),
+                1,
+                "ollama",
+                "qwen3.5:9b",
+                "## 综合结论\n来源外研究记录为 PRIVATE_17C [E1]。\n",
+                format_utc_datetime(NOW + timedelta(seconds=12)),
+                json.dumps(
+                    {
+                        "covered_sources": [
+                            {"video_id": must_imp.content_id, "title": "must.md"},
+                            {"video_id": must_imp.content_id, "title": "must.md"},
+                        ],
+                        "covered_source_count": 2,
+                    }
+                ),
+            ),
+        )
+        wconn.execute(
+            """
+            INSERT INTO research_qa_sessions (
+                session_id, question, answer_zh, key_takeaways_json,
+                action_items_json, citations_json, video_count,
+                provider, model, obsidian_markdown, created_at, scope_json
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                "qa-r5-body-wikilink-must",
+                "R5_BODY_WIKILINK_MUST",
+                "综合结论见 [[private.md]]。PRIVATE_17C [E1]。",
+                "[]",
+                "[]",
+                json.dumps([{"video_id": must_imp.content_id, "video_title": "must.md"}]),
+                1,
+                "ollama",
+                "qwen3.5:9b",
+                "## 综合结论\n综合结论见 [[private.md]]。PRIVATE_17C [E1]。\n",
+                format_utc_datetime(NOW + timedelta(seconds=13)),
+                json.dumps(
+                    {
+                        "covered_sources": [
+                            {"video_id": must_imp.content_id, "title": "must.md"},
+                        ],
+                        "covered_source_count": 1,
+                    }
+                ),
+            ),
+        )
+        wconn.execute(
+            """
+            INSERT INTO research_qa_sessions (
+                session_id, question, answer_zh, key_takeaways_json,
+                action_items_json, citations_json, video_count,
+                provider, model, obsidian_markdown, created_at, scope_json
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                "qa-r5-quote-wikilink-star",
+                "R5_QUOTE_WIKILINK_STAR",
+                "收藏 26°C [E1]。\n> 摘录引用 [[private.md]]：PRIVATE_17C [E1]。",
+                "[]",
+                "[]",
+                json.dumps([{"video_id": star_imp.content_id, "video_title": "star.md"}]),
+                1,
+                "ollama",
+                "qwen3.5:9b",
+                "## 原文证据链\n> 摘录引用 [[private.md]]：PRIVATE_17C\n",
+                format_utc_datetime(NOW + timedelta(seconds=14)),
+                json.dumps(
+                    {
+                        "covered_sources": [
+                            {"video_id": star_imp.content_id, "title": "star.md"},
+                        ],
+                        "covered_source_count": 1,
+                    }
+                ),
+            ),
+        )
         wconn.commit()
     finally:
         wconn.close()
 
     all_qas, all_counts, _ = _qa_entries("all")
-    assert len(all_qas) == 5
-    assert all_counts["research_sessions"] == 5
+    assert len(all_qas) == 8
+    assert all_counts["research_sessions"] == 8
 
     must_qas, must_counts, must_zip = _qa_entries("must_watch")
     assert len(must_qas) == 1
@@ -1794,6 +1960,8 @@ def test_r3_p1_03b_scoped_obsidian_bundle_filters_research_qa_sessions(
         "R3_CROSS_MIXED" in q
         or "R3_OUTSIDE_ONLY" in q
         or "R4_INCOMPLETE_MUST_OTHER" in q
+        or "R5_REPEATED_COVER_MUST" in q
+        or "R5_BODY_WIKILINK_MUST" in q
         for q in must_qas
     )
     assert must_counts["research_sessions"] == 1
@@ -2237,7 +2405,41 @@ def test_r3_p1_07_and_p2_04_pinned_https_download_no_proxy_and_single_budgeted_p
         hub._default_whisper_download(
             "mlx-community/whisper-small-mlx", "small-mlx", "cn_mirror", lambda _p: None
         )
-    assert total_streamed["bytes"] <= 242 + len(cfg_bytes)
+    # 241/242 bytes spent on Mirror 1 -> remaining < min_valid_repo_bytes -> Mirror 2 reads 0 B!
+    assert total_streamed["bytes"] == 241
     assert any("hf-mirror.com" in u for u in opened_urls)
-    assert not any("huggingface.co/resolve/" in u and u.endswith("/weights.npz") for u in opened_urls)
+    assert not any("huggingface.co" in u for u in opened_urls)
+    assert not list((hub._project_root / ".local-transcription" / "models").glob(".staging-*"))
+
+    # Case B: Mirror 1 spends 100B, Mirror 2 has no Content-Length and tries to stream 500B -> bounded reads cap <= 242+1
+    total_streamed["bytes"] = 0
+    opened_urls.clear()
+    mirror2_max_read_req = {"max": 0}
+
+    class _FakeRespBounded(_FakeResp):
+        def read(self, n: int = -1) -> bytes:
+            if "huggingface.co" in self._url and "/resolve/" in self._url:
+                mirror2_max_read_req["max"] = max(mirror2_max_read_req["max"], n)
+            return super().read(n)
+
+    class _FakeOpenerCaseB(_FakeOpener):
+        def open(self, req: urllib.request.Request, timeout: float = 30.0) -> _FakeResp:
+            del timeout
+            url = req.full_url
+            opened_urls.append(url)
+            if "/api/models/" in url:
+                return _FakeRespBounded(url, meta_bytes)
+            if url.endswith("/config.json"):
+                return _FakeRespBounded(url, cfg_bytes)
+            if url.startswith("https://hf-mirror.com"):
+                return _FakeRespBounded(url, b"BAD_NPZ_" + (b"x" * (76 - 8)))  # 24+76 = 100B
+            return _FakeRespBounded(url, b"x" * 500)
+
+    monkeypatch.setattr(hub, "_build_whisper_https_opener", lambda: _FakeOpenerCaseB())
+    with pytest.raises(RuntimeError):
+        hub._default_whisper_download(
+            "mlx-community/whisper-small-mlx", "small-mlx", "cn_mirror", lambda _p: None
+        )
+    assert total_streamed["bytes"] <= 242 + 1
+    assert mirror2_max_read_req["max"] <= 142
     assert not list((hub._project_root / ".local-transcription" / "models").glob(".staging-*"))
