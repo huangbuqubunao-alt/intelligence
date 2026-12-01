@@ -2058,7 +2058,7 @@ def test_round5_weekly_brief_freshness_and_obsidian_vault_zip_bundle(
     assert bundle_json["counts"]["topics"] == 2
     assert bundle_json["counts"]["topic_mocs"] == 2
     assert bundle_json["counts"]["weekly_briefs"] >= 1
-    assert bundle_json["counts"]["research_sessions"] == 1
+    assert bundle_json["counts"]["research_sessions"] == 0
 
     raw_zip = base64.b64decode(bundle_json["archive_base64"])
     assert secret_marker.encode("utf-8") not in raw_zip
@@ -2067,6 +2067,7 @@ def test_round5_weekly_brief_freshness_and_obsidian_vault_zip_bundle(
         names = zf.namelist()
         assert all(not n.startswith("/") and ".." not in n for n in names)
         assert "00-AI情报知识库总览 Index.md" in names
+        assert not any(n.startswith("04-跨视频深度问答/") for n in names)
         moc_files = sorted(n for n in names if n.startswith("02-专题演化MOC/"))
         assert moc_files == [
             "02-专题演化MOC/AI Agent 与自动化架构.md",
@@ -2095,6 +2096,8 @@ def test_round5_weekly_brief_freshness_and_obsidian_vault_zip_bundle(
         assert "03-视频深度笔记/Deterministic Agent Loops.md" in video_notes
         assert "03-视频深度笔记/Vertical AI Pricing Monetization Playbook.md" in video_notes
         assert "03-视频深度笔记/Autonomous Security Verification.md" in video_notes
+        qa_notes = [n for n in zf_all.namelist() if n.startswith("04-跨视频深度问答/")]
+        assert len(qa_notes) == 1
 
     # Invalid scope returns 422 VALIDATION_ERROR cleanly
     bad_code, _ = fast_app.handle(

@@ -13,6 +13,7 @@ Weekly V1 light up natively.
 
 from __future__ import annotations
 
+import ast
 import base64
 import contextlib
 import hashlib
@@ -603,6 +604,13 @@ class _PinnedHTTPSConnection(http.client.HTTPSConnection):
         raise OSError("No validated public IP addresses available")
 
 
+class _RejectHttpHandler(urllib.request.HTTPHandler):
+    """Unconditionally reject plain HTTP requests on HTTPS-only download openers."""
+
+    def http_open(self, req: urllib.request.Request) -> http.client.HTTPResponse:
+        raise urllib.error.URLError("拒绝非 HTTPS 下载请求。")
+
+
 class _PinnedHTTPSHandler(urllib.request.HTTPSHandler):
     """urllib HTTPS handler pinned to a single atomic DNS-to-IP resolution."""
 
@@ -614,11 +622,22 @@ class _PinnedHTTPSHandler(urllib.request.HTTPSHandler):
                 "CLOUD_ENDPOINT_BLOCKED",
                 "云端 API 请求协议不受支持，已按安全策略拦截。",
             )
-        expected_host, expected_port, pinned_ips = _verify_cloud_endpoint_dns(
-            req.full_url
-        )
         req_host = (parsed.hostname or "").strip().lower()
         req_port = parsed.port or 443
+        pre_pinned = getattr(req, "_pinned_dns_target", None)
+        if (
+            isinstance(pre_pinned, tuple)
+            and len(pre_pinned) == 3
+            and pre_pinned[0] == req_host
+            and pre_pinned[1] == req_port
+            and isinstance(pre_pinned[2], tuple)
+            and pre_pinned[2]
+        ):
+            expected_host, expected_port, pinned_ips = pre_pinned
+        else:
+            expected_host, expected_port, pinned_ips = _verify_cloud_endpoint_dns(
+                req.full_url
+            )
         if req_host != expected_host or req_port != expected_port:
             raise ApiError(
                 HTTPStatus.BAD_GATEWAY,
@@ -1672,7 +1691,7 @@ _BILINGUAL_CONCEPT_GROUPS: tuple[tuple[str, str], ...] = (
     ("c:profit", r"(?:利润|盈利|毛利|\bprofits?\b|\bmargins?\b)"),
     ("c:cost", r"(?:成本|费用|开销|\bcosts?\b|\bexpenses?\b)"),
     ("c:price", r"(?:售价|价格|客单价|\bpric(?:e|es|ing)\b)"),
-    ("c:temp", r"(?:温度|气温|\btemperature\b|\bcelsius\b)"),
+    ("c:temp", r"(?:温度|温差|气温|°[Cc]|℃|摄氏度|\btemperature\b|\bcelsius\b)"),
     ("c:perf", r"(?:性能|提速|吞吐|延迟|\bperformances?\b|\blatency\b|\bthroughput\b|\bspeed\b)"),
     ("c:search", r"(?:搜索|检索|查询|\bsearch(?:es|ing)?\b|\bretriev(?:e|al)\b|\bquer(?:y|ies)\b)"),
     ("c:index", r"(?:索引|\bindex(?:ing|ed|es)?\b)"),
@@ -1967,6 +1986,7 @@ def _atomic_fragment_supports_facts(
     all_ev_anchors: set[str],
     frag: str,
     parent_sentence: str | None = None,
+    parent_excerpt: str | None = None,
 ) -> bool:
     if _atomic_sentence_supports_claim(
         claim_facts=claim_facts,
@@ -1979,11 +1999,15 @@ def _atomic_fragment_supports_facts(
         ev_sent=frag,
     ):
         return True
-    if not parent_sentence or parent_sentence == frag:
+    has_parent_context = bool(
+        (parent_sentence and parent_sentence != frag)
+        or (parent_excerpt and parent_excerpt != frag)
+    )
+    if not has_parent_context:
         return False
-    # Allow shared sentence-level context anchors/concepts (e.g. "上午...，两者相差 8°C")
+    # Allow shared sentence/excerpt context anchors/concepts (e.g. "上午十点...气温...。两处相差 8°C。")
     # ONLY when all typed facts and polarity/entity/anchor checks strictly pass on `frag` itself
-    # and the parent sentence introduces no conflicting named entity.
+    # and the parent sentence/excerpt introduces no conflicting named entity.
     ev_facts = _extract_typed_facts(frag, is_claim=False)
     for cf in claim_facts:
         if not _fact_matches_in_sentence(cf, ev_facts):
@@ -1997,7 +2021,7 @@ def _atomic_fragment_supports_facts(
     if (claim_trend is None) != (ev_trend is None) and claim_neg != ev_neg:
         return False
     ev_entities = _extract_named_entities(frag)
-    parent_entities = _extract_named_entities(parent_sentence)
+    parent_entities = _extract_named_entities(parent_sentence) if parent_sentence else set()
     for kind, ident in claim_entities:
         if (kind, ident) not in ev_entities:
             if any(ek == kind and ei != ident for ek, ei in ev_entities | parent_entities):
@@ -2026,27 +2050,190 @@ def _atomic_fragment_supports_facts(
         if unseen_named_claim and named_ev:
             return False
     claim_support = claim_anchors | claim_concepts
-    parent_support = (
-        ev_anchors
-        | ev_concepts
-        | _extract_subject_metric_anchors(parent_sentence)
-        | _extract_concept_tags(parent_sentence)
-    )
+    parent_support = set(ev_anchors) | set(ev_concepts)
+    if parent_sentence:
+        parent_support |= _extract_subject_metric_anchors(parent_sentence)
+        parent_support |= _extract_concept_tags(parent_sentence)
+    if parent_excerpt and parent_excerpt != parent_sentence:
+        excerpt_entities = _extract_named_entities(parent_excerpt)
+        excerpt_has_conflict = bool(
+            claim_entities
+            and any(
+                ek == kind and ei != ident
+                for kind, ident in claim_entities
+                for ek, ei in excerpt_entities
+            )
+        )
+        if not excerpt_has_conflict:
+            parent_support |= _extract_concept_tags(parent_excerpt)
+            if not excerpt_entities or not (excerpt_entities - (ev_entities | parent_entities)):
+                parent_support |= _extract_subject_metric_anchors(parent_excerpt)
     return not (claim_support and parent_support and not (claim_support & parent_support))
 
 
 _LEADING_CONNECTOR_STRIP_RE = re.compile(
-    r"^(?:并且|而且|同时|从而|因此|所以|进而|并|且|而|但|不过|另外|此外|以及|\b(?:and|while|but|also)\b)\s*",
+    r"^(?:并且|而且|同时|从而|因此|所以|进而|并|也|还|更|又|且|而|但|不过|另外|此外|以及|\b(?:and|while|but|also)\b)\s*",
     re.IGNORECASE,
 )
 _COORDINATED_TAIL_SPLIT_RE = re.compile(
-    r"(?:并且|而且|同时|从而|因此|所以|进而|\s+并(?=[\u4e00-\u9fff])|(?<=[°℃%0-9a-zA-Z])并(?=[\u4e00-\u9fff])|\band\s+(?:also\s+)?(?:confirm|prove|show|reduce|cause|approve)|\b(?:confirming|proving)\b)",
+    r"(?:并且|而且|同时|从而|因此|所以|进而|\s+(?:并|也|还|更|又|且|而|但)(?=[\u4e00-\u9fff])|(?<=[°℃%0-9a-zA-Z])(?:并|也|还|更|又|且|而|但)(?=[\u4e00-\u9fff])|\band\s+(?:also\s+)?(?:confirm|prove|show|reduce|cause|approve)|\b(?:confirming|proving)\b)",
     re.IGNORECASE,
 )
 _CAUSAL_EXTRAPOLATION_CLAIM_RE = re.compile(
-    r"(?:证实|证明|说明|导致|引起|治愈|批准|拨款|预算|死亡率?|疗效|药物|\b(?:proves?|proved|proving|confirms?|confirmed|confirming|causes?|caused|cures?|approved)\b)",
+    r"(?:证实|证明|说明|表明|显示|意味着|导致|引起|引发|治愈|批准|拨款|预算|死亡率?|疗效|药物|\b(?:proves?|proved|proving|confirms?|confirmed|confirming|causes?|caused|cures?|approved)\b)",
     re.IGNORECASE,
 )
+_RESIDUAL_ZH_NEUTRAL_RE = re.compile(
+    r"(?:但是|不过|然而|而且|并且|以及|或者|还是|因为|所以|因此|虽然|如果|即使|只能|只能说|仅能|不能|无法|没有|并未|尚未|已经|目前|现在|当前|同时|另外|此外|其中|包括|关于|对于|根据|基于|按照|分别|两者|两处|两地|之间|相差|差异|差值|指出|提到|认为|表示|以上|以下|左右|大约|超过|多于|少于|容易|往往|通常|一般|比较|较为|足够|很|非常|仍然|依然|一直|继续|为|是|有|在|于|到|达|约|共|计|与|和|及|的|了|着|过|并|也|还|更|又|能|可|会|被|将|把|该|此|其|这|那|各|均|仅|只)"
+)
+_CONCEPT_COVERAGE_TERMS: dict[str, tuple[str, ...]] = {
+    "c:revenue": ("营收", "收入"),
+    "c:profit": ("利润", "盈利", "毛利"),
+    "c:cost": ("成本", "费用", "开销"),
+    "c:price": ("售价", "价格", "单价", "客单价"),
+    "c:temp": ("温度", "温差", "气温", "摄氏", "温度差"),
+    "c:perf": ("性能", "提速", "吞吐", "延迟"),
+    "c:search": ("搜索", "检索", "查询"),
+    "c:index": ("索引",),
+    "c:local": ("本地", "本机", "离线", "单机"),
+    "c:collab": ("协作", "协同", "多人"),
+    "c:realtime": ("实时",),
+    "c:document": ("文档", "文稿", "文本"),
+    "c:ai": ("智能", "模型", "人工"),
+    "c:workflow": ("工作", "流程"),
+    "c:autonomous": ("自主", "自动"),
+    "c:manual": ("人工", "手动"),
+    "c:patent": ("专利",),
+    "c:recovery": ("恢复", "还原"),
+    "c:security": ("安全", "隐私", "脱敏"),
+    "c:auth": ("授权", "登录", "认证"),
+    "c:video": ("视频",),
+    "c:audio": ("音频", "语音"),
+    "c:transcript": ("字幕", "转录"),
+    "c:model": ("模型",),
+    "c:cache": ("缓存",),
+    "c:database": ("数据", "库"),
+    "c:network": ("网络", "代理"),
+}
+
+
+def _has_unsupported_residual_predicate(
+    clean_clause: str,
+    excerpts: Sequence[str],
+    ev_sentences: Sequence[str],
+) -> bool:
+    """Detect piggybacked unsupported predicates attached onto a valid fact clause."""
+    probe = unicodedata.normalize("NFKC", str(clean_clause or "")).strip()
+    if not probe:
+        return False
+    probe = _LEADING_FRAMING_CLAUSE_RE.sub("", probe)
+    probe = _CITATION_FRAMING_LEADIN_RE.sub("", probe).strip()
+    if not probe:
+        return False
+
+    ev_zh_tokens: set[str] = set()
+    ev_en_stems: set[str] = set()
+    ev_concepts: set[str] = set()
+    for s in list(excerpts) + list(ev_sentences):
+        norm_s = _normalize_anchor_text(s)
+        ev_concepts.update(_extract_concept_tags(s))
+        for dom in _extract_domain_terms(
+            s, include_metric_nouns=True, strip_meta=True, strip_glue=True
+        ):
+            ev_zh_tokens.add(dom)
+        for run in re.findall(r"[\u4e00-\u9fff]{2,}", norm_s):
+            ev_zh_tokens.add(run)
+            for i in range(len(run) - 1):
+                ev_zh_tokens.add(run[i : i + 2])
+            for i in range(len(run) - 2):
+                ev_zh_tokens.add(run[i : i + 3])
+        for word in re.findall(r"[a-z]{3,}", norm_s):
+            if word not in _GENERIC_STOPWORDS_EN:
+                ev_en_stems.add(word[:5])
+    for concept in ev_concepts:
+        ev_zh_tokens.update(_CONCEPT_COVERAGE_TERMS.get(concept, ()))
+
+    # Mask typed facts into separators so adjacent unpunctuated residual predicates become isolated
+    masked = probe
+    for pat in (
+        _DATE_YMD_RE,
+        _DATE_MD_RE,
+        _PCT_RE,
+        _CUR_SYMBOL_RE,
+        _CUR_SUFFIX_RE,
+        _HASH_CODE_RE,
+        _YEAR_RE,
+        _ARABIC_WITH_MEASURE_RE,
+        _ARABIC_WITH_UNIT_RE,
+        _ARABIC_BARE_RE,
+        _CN_COUNTED_RE,
+    ):
+        masked = pat.sub(" | ", masked)
+
+    raw_segments: list[str] = []
+    for chunk in re.split(r"[|，,；;。！？!?\n]+", masked):
+        chunk = chunk.strip()
+        if not chunk:
+            continue
+        sub_chunks = [p.strip() for p in _COORDINATED_TAIL_SPLIT_RE.split(chunk) if p and p.strip()]
+        raw_segments.extend(sub_chunks if len(sub_chunks) > 1 else [chunk])
+
+    for seg in raw_segments:
+        cleaned_seg = _LEADING_CONNECTOR_STRIP_RE.sub("", seg).strip()
+        if not cleaned_seg:
+            continue
+        if _LEADING_FRAMING_CLAUSE_RE.search(cleaned_seg) or _CITATION_FRAMING_LEADIN_RE.search(cleaned_seg):
+            continue
+        has_extrapolation = bool(_CAUSAL_EXTRAPOLATION_CLAIM_RE.search(cleaned_seg))
+        norm_seg = _normalize_anchor_text(cleaned_seg)
+        # Neutralize common glue words BEFORE measuring uncovered CJK spans
+        residual_zh_source = _RESIDUAL_ZH_NEUTRAL_RE.sub(" ", norm_seg)
+        residual_zh_source = _META_STUB_WORDS_ZH_RE.sub(" ", residual_zh_source)
+
+        covered_zh = 0
+        uncovered_zh = 0
+        max_uncovered_span = 0
+        for run in re.findall(r"[\u4e00-\u9fff]{2,}", residual_zh_source):
+            n = len(run)
+            covered = [False] * n
+            for i in range(n):
+                for span in (2, 3, 4):
+                    if i + span <= n and run[i : i + span] in ev_zh_tokens:
+                        for k in range(i, i + span):
+                            covered[k] = True
+            cur_span = 0
+            for flag in covered:
+                if not flag:
+                    uncovered_zh += 1
+                    cur_span += 1
+                    if cur_span > max_uncovered_span:
+                        max_uncovered_span = cur_span
+                else:
+                    covered_zh += 1
+                    cur_span = 0
+
+        en_words_all = [
+            w[:5]
+            for w in re.findall(r"[a-z]{3,}", norm_seg)
+            if w not in _GENERIC_STOPWORDS_EN
+        ]
+        total_en_words = len(en_words_all)
+        seg_en_words = [w for w in en_words_all if w not in ev_en_stems]
+        uncovered_ratio = uncovered_zh / max(1, covered_zh + uncovered_zh)
+        en_uncovered_ratio = len(seg_en_words) / max(1, total_en_words)
+
+        if has_extrapolation and (
+            (uncovered_zh >= 3 and uncovered_ratio >= 0.50)
+            or (len(seg_en_words) >= 2 and en_uncovered_ratio >= 0.50)
+        ):
+            return True
+        if uncovered_zh >= 4 and max_uncovered_span >= 4 and uncovered_ratio >= 0.60:
+            return True
+        if uncovered_zh >= 5 and covered_zh == 0:
+            return True
+        if len(seg_en_words) >= 3 and en_uncovered_ratio >= 0.65:
+            return True
+    return False
 
 
 def _extract_coordinated_non_fact_tails(sub_text: str) -> list[str]:
@@ -2124,7 +2311,7 @@ def _evaluate_clause_against_cited_evidence(
         return False, "NO_VERIFIED_CITATIONS", "REJECTED"
 
     ev_sentences: list[str] = []
-    ev_clause_records: list[tuple[str, str]] = []
+    ev_clause_records: list[tuple[str, str, str]] = []
     for exc in excerpts:
         full_sents = [s.strip() for s in re.split(r"[。！？!?；;\n]+", exc) if s.strip()]
         if not full_sents:
@@ -2133,7 +2320,7 @@ def _evaluate_clause_against_cited_evidence(
             parts = [s.strip() for s in re.split(r"[，,]+", full_sent) if s.strip()]
             for frag in (parts if parts else [full_sent]):
                 ev_sentences.append(frag)
-                ev_clause_records.append((frag, full_sent))
+                ev_clause_records.append((frag, full_sent, exc))
 
     claim_facts = _extract_typed_facts(clause, is_claim=True)
     claim_trend = _extract_trend_direction(clause)
@@ -2200,7 +2387,7 @@ def _evaluate_clause_against_cited_evidence(
         if not matched_atomic_sents and len(claim_facts) == 1:
             matched_atomic_sents = [
                 frag
-                for frag, parent_sent in ev_clause_records
+                for frag, parent_sent, parent_exc in ev_clause_records
                 if _atomic_fragment_supports_facts(
                     claim_facts=claim_facts,
                     claim_trend=claim_trend,
@@ -2211,6 +2398,7 @@ def _evaluate_clause_against_cited_evidence(
                     all_ev_anchors=all_ev_anchors,
                     frag=frag,
                     parent_sentence=parent_sent,
+                    parent_excerpt=parent_exc,
                 )
             ]
         if matched_atomic_sents:
@@ -2227,6 +2415,10 @@ def _evaluate_clause_against_cited_evidence(
             for tail_part in _extract_coordinated_non_fact_tails(clean_clause_probe):
                 if not _is_non_fact_subclause_supported(tail_part, excerpts, ev_sentences):
                     return False, "UNSUPPORTED_CLAIM_UNVERIFIED", "REJECTED"
+            if same_script_excerpts and _has_unsupported_residual_predicate(
+                clean_clause_probe, excerpts, ev_sentences
+            ):
+                return False, "UNSUPPORTED_CLAIM_UNVERIFIED", "REJECTED"
             is_exact = same_script_excerpts and any(
                 _exact_sentence_contains_claim(clause, s) for s in matched_atomic_sents
             )
@@ -2266,7 +2458,7 @@ def _evaluate_clause_against_cited_evidence(
                         break
                     sub_matches = [
                         frag
-                        for frag, parent_sent in ev_clause_records
+                        for frag, parent_sent, parent_exc in ev_clause_records
                         if _atomic_fragment_supports_facts(
                             claim_facts=sub_facts,
                             claim_trend=sub_trend,
@@ -2277,6 +2469,7 @@ def _evaluate_clause_against_cited_evidence(
                             all_ev_anchors=all_ev_anchors,
                             frag=frag,
                             parent_sentence=parent_sent,
+                            parent_excerpt=parent_exc,
                         )
                     ]
                     if not sub_matches:
@@ -2291,6 +2484,12 @@ def _evaluate_clause_against_cited_evidence(
                                 extra_unsupported = True
                                 break
                         if not all_sub_supported:
+                            break
+                        if same_script_excerpts and _has_unsupported_residual_predicate(
+                            sub_text, excerpts, ev_sentences
+                        ):
+                            all_sub_supported = False
+                            extra_unsupported = True
                             break
                     if not any(
                         _exact_sentence_contains_claim(sub_text, m) for m in sub_matches
@@ -2404,6 +2603,17 @@ def _evaluate_clause_against_cited_evidence(
                 supported = True
                 break
         if not supported:
+            return False, "UNSUPPORTED_CLAIM_UNVERIFIED", "REJECTED"
+        for tail_part in _extract_coordinated_non_fact_tails(clean_clause_probe):
+            if not _is_non_fact_subclause_supported(
+                tail_part, pool_excerpts, pool_sentences
+            ):
+                return False, "UNSUPPORTED_CLAIM_UNVERIFIED", "REJECTED"
+        if _CAUSAL_EXTRAPOLATION_CLAIM_RE.search(
+            clean_clause_probe
+        ) and _has_unsupported_residual_predicate(
+            clean_clause_probe, pool_excerpts, pool_sentences
+        ):
             return False, "UNSUPPORTED_CLAIM_UNVERIFIED", "REJECTED"
         is_exact = any(_exact_sentence_contains_claim(clause, s) for s in ev_sentences)
         return True, None, ("EXACT_SUPPORTED" if is_exact else "HEURISTIC_ONLY")
@@ -3418,6 +3628,98 @@ def _is_mlx_whisper_runtime_installed() -> bool:
     return importlib.util.find_spec("mlx_whisper") is not None
 
 
+_NPY_DESCR_RE = re.compile(r"^[<>|=]?([biufcmMSUV])([1-9][0-9]*)$")
+_SAFETENSORS_DTYPE_BYTES: dict[str, int] = {
+    "BOOL": 1,
+    "U8": 1,
+    "I8": 1,
+    "F8_E5M2": 1,
+    "F8_E4M3": 1,
+    "I16": 2,
+    "U16": 2,
+    "F16": 2,
+    "BF16": 2,
+    "I32": 4,
+    "U32": 4,
+    "F32": 4,
+    "I64": 8,
+    "U64": 8,
+    "F64": 8,
+}
+
+
+def _validate_npy_stream(member: Any, declared_size: int) -> tuple[bool, int]:
+    """Validate NPY v1/v2/v3 header syntax, dtype/shape bounds, and exact payload length."""
+    try:
+        prefix = member.read(8)
+        if not isinstance(prefix, (bytes, bytearray)) or len(prefix) != 8:
+            return False, 0
+        if prefix[:6] != b"\x93NUMPY":
+            return False, 0
+        major, minor = prefix[6], prefix[7]
+        if (major, minor) == (1, 0):
+            len_raw = member.read(2)
+            if len(len_raw) != 2:
+                return False, 0
+            hlen = struct.unpack("<H", len_raw)[0]
+            prefix_len = 10
+            hdr_encoding = "latin1"
+        elif (major, minor) in {(2, 0), (3, 0)}:
+            len_raw = member.read(4)
+            if len(len_raw) != 4:
+                return False, 0
+            hlen = struct.unpack("<I", len_raw)[0]
+            prefix_len = 12
+            hdr_encoding = "latin1" if major == 2 else "utf-8"
+        else:
+            return False, 0
+        if hlen < 1 or hlen > 1_048_576:
+            return False, 0
+        hdr_raw = member.read(hlen)
+        if len(hdr_raw) != hlen:
+            return False, 0
+        header = ast.literal_eval(hdr_raw.decode(hdr_encoding).strip())
+        if not isinstance(header, dict):
+            return False, 0
+        descr = header.get("descr")
+        fortran_order = header.get("fortran_order")
+        shape = header.get("shape")
+        if not isinstance(descr, str) or not isinstance(fortran_order, bool):
+            return False, 0
+        if not isinstance(shape, tuple) or any(
+            isinstance(dim, bool) or not isinstance(dim, int) or dim < 0 for dim in shape
+        ):
+            return False, 0
+        m = _NPY_DESCR_RE.fullmatch(descr.strip())
+        if m is None:
+            return False, 0
+        kind, itemsize = m.group(1), int(m.group(2))
+        if kind == "b" and itemsize != 1:
+            return False, 0
+        if kind in {"i", "u"} and itemsize not in {1, 2, 4, 8}:
+            return False, 0
+        if kind == "f" and itemsize not in {2, 4, 8, 16}:
+            return False, 0
+        if kind == "c" and itemsize not in {8, 16, 32}:
+            return False, 0
+        expected_data_bytes = math.prod(shape) * itemsize
+        if declared_size != prefix_len + hlen + expected_data_bytes:
+            return False, 0
+        actual_data_bytes = 0
+        while True:
+            chunk = member.read(65536)
+            if not chunk:
+                break
+            actual_data_bytes += len(chunk)
+            if actual_data_bytes > expected_data_bytes:
+                return False, 0
+        if actual_data_bytes != expected_data_bytes:
+            return False, 0
+        return True, expected_data_bytes
+    except (OSError, ValueError, SyntaxError, UnicodeDecodeError, struct.error, zipfile.BadZipFile, EOFError):
+        return False, 0
+
+
 def _validate_whisper_model_dir(model_dir: Path) -> bool:
     if not model_dir.is_dir() or model_dir.is_symlink():
         return False
@@ -3444,6 +3746,7 @@ def _validate_whisper_model_dir(model_dir: Path) -> bool:
     if not weight_files:
         return False
 
+    total_weight_tensor_bytes = 0
     for wpath in weight_files:
         try:
             wsize = wpath.stat().st_size
@@ -3458,15 +3761,31 @@ def _validate_whisper_model_dir(model_dir: Path) -> bool:
                     if not infos:
                         return False
                     saw_npy = False
+                    npz_data_bytes = 0
                     for info in infos:
                         with zf.open(info, "r") as member:
-                            head = member.read(6)
-                        if info.filename.endswith(".npy"):
-                            saw_npy = True
-                            if head[:6] != b"\x93NUMPY":
-                                return False
-                    if not saw_npy:
+                            if info.filename.endswith(".npy"):
+                                saw_npy = True
+                                ok_npy, npy_data_bytes = _validate_npy_stream(
+                                    member, info.file_size
+                                )
+                                if not ok_npy:
+                                    return False
+                                npz_data_bytes += npy_data_bytes
+                            else:
+                                seen_other = 0
+                                while True:
+                                    chunk = member.read(65536)
+                                    if not chunk:
+                                        break
+                                    seen_other += len(chunk)
+                                    if seen_other > info.file_size:
+                                        return False
+                                if seen_other != info.file_size:
+                                    return False
+                    if not saw_npy or npz_data_bytes <= 0:
                         return False
+                    total_weight_tensor_bytes += npz_data_bytes
             except (zipfile.BadZipFile, OSError, EOFError, ValueError):
                 return False
         else:
@@ -3488,12 +3807,23 @@ def _validate_whisper_model_dir(model_dir: Path) -> bool:
                 if not isinstance(header_obj, dict):
                     return False
                 data_bytes = wsize - 8 - hlen
+                tensor_count = 0
+                st_tensor_bytes = 0
                 for key, entry in header_obj.items():
                     if key == "__metadata__":
                         continue
                     if not isinstance(entry, Mapping):
                         return False
+                    dtype_raw = entry.get("dtype")
+                    shape_raw = entry.get("shape")
                     offsets = entry.get("data_offsets")
+                    if not isinstance(dtype_raw, str) or dtype_raw not in _SAFETENSORS_DTYPE_BYTES:
+                        return False
+                    if not isinstance(shape_raw, list) or any(
+                        isinstance(dim, bool) or not isinstance(dim, int) or dim < 0
+                        for dim in shape_raw
+                    ):
+                        return False
                     if not isinstance(offsets, list) or len(offsets) != 2:
                         return False
                     start_off, end_off = offsets[0], offsets[1]
@@ -3507,8 +3837,19 @@ def _validate_whisper_model_dir(model_dir: Path) -> bool:
                         or end_off > data_bytes
                     ):
                         return False
+                    expected_span = math.prod(shape_raw) * _SAFETENSORS_DTYPE_BYTES[dtype_raw]
+                    if (end_off - start_off) != expected_span:
+                        return False
+                    tensor_count += 1
+                    st_tensor_bytes += expected_span
+                if tensor_count == 0 or st_tensor_bytes <= 0:
+                    return False
+                total_weight_tensor_bytes += st_tensor_bytes
             except (OSError, UnicodeDecodeError, ValueError, struct.error):
                 return False
+
+    if total_weight_tensor_bytes <= 0:
+        return False
 
     for jpath in model_dir.rglob("*.json"):
         if jpath == cfg_path:
@@ -3559,12 +3900,13 @@ class _StrictHttpsRedirectHandler(urllib.request.HTTPRedirectHandler):
         if literal_ip is not None and _is_non_public_ip(literal_ip):
             raise urllib.error.URLError("拒绝重定向到内网或保留地址。")
         try:
-            _verify_cloud_endpoint_dns(target)
+            pinned_target = _verify_cloud_endpoint_dns(target)
         except (ValueError, ApiError) as err:
             raise urllib.error.URLError(f"拒绝不安全的重定向目标: {err}") from err
         next_req = super().redirect_request(req, fp, code, msg, headers, newurl)
         if next_req is not None:
             setattr(next_req, "_whisper_redirect_hops", hops)
+            setattr(next_req, "_pinned_dns_target", pinned_target)
         return next_req
 
 
@@ -3708,6 +4050,9 @@ class WorkspaceIntelligenceHub:
         self._active_request_closables: dict[str, list[Any]] = {}
         self._cancelled_request_ids: deque[str] = deque(maxlen=256)
         self._cancelled_request_set: set[str] = set()
+        self._request_states: dict[str, str] = {}
+        self._committed_request_ids: deque[str] = deque(maxlen=256)
+        self._committed_request_set: set[str] = set()
         self._request_ctx = threading.local()
         self._db_lock = threading.RLock()
         self._visual_locks_guard = threading.Lock()
@@ -3781,6 +4126,13 @@ class WorkspaceIntelligenceHub:
             raise ValueError("request_id format is invalid")
         to_close: list[Any] = []
         with self._cancel_lock:
+            state = self._request_states.get(clean_id)
+            if state in {"COMMITTING", "COMMITTED"} or clean_id in self._committed_request_set:
+                return {
+                    "cancelled": False,
+                    "already_committed": True,
+                    "request_id": clean_id,
+                }
             if clean_id not in self._cancelled_request_set:
                 if (
                     self._cancelled_request_ids.maxlen is not None
@@ -3790,6 +4142,7 @@ class WorkspaceIntelligenceHub:
                     self._cancelled_request_set.discard(evicted)
                 self._cancelled_request_ids.append(clean_id)
                 self._cancelled_request_set.add(clean_id)
+            self._request_states[clean_id] = "CANCELLED"
             ev = self._active_cancel_events.get(clean_id)
             if ev is not None:
                 ev.set()
@@ -3812,6 +4165,9 @@ class WorkspaceIntelligenceHub:
             ev = threading.Event()
             if request_id in self._cancelled_request_set:
                 ev.set()
+                self._request_states[request_id] = "CANCELLED"
+            else:
+                self._request_states[request_id] = "RUNNING"
             self._active_cancel_events[request_id] = ev
             return ev
 
@@ -3823,7 +4179,10 @@ class WorkspaceIntelligenceHub:
         if request_id is None:
             return False
         with self._cancel_lock:
-            return request_id in self._cancelled_request_set
+            return (
+                request_id in self._cancelled_request_set
+                or self._request_states.get(request_id) == "CANCELLED"
+            )
 
     def _raise_if_cancelled(
         self,
@@ -3834,12 +4193,51 @@ class WorkspaceIntelligenceHub:
         if self._is_request_cancelled(request_id, event):
             raise ApiError(HTTPStatus.CONFLICT, "REQUEST_CANCELLED", message)
 
+    def _enter_commit_or_raise_cancelled(
+        self,
+        request_id: str | None,
+        event: threading.Event | None,
+        message: str = "请求已取消。",
+    ) -> None:
+        if request_id is None:
+            return
+        with self._cancel_lock:
+            if (
+                (event is not None and event.is_set())
+                or request_id in self._cancelled_request_set
+                or self._request_states.get(request_id) == "CANCELLED"
+            ):
+                self._request_states[request_id] = "CANCELLED"
+                raise ApiError(HTTPStatus.CONFLICT, "REQUEST_CANCELLED", message)
+            self._request_states[request_id] = "COMMITTING"
+
+    def _finish_commit(self, request_id: str | None, *, succeeded: bool) -> None:
+        if request_id is None:
+            return
+        with self._cancel_lock:
+            if succeeded:
+                self._request_states[request_id] = "COMMITTED"
+                if request_id not in self._committed_request_set:
+                    if (
+                        self._committed_request_ids.maxlen is not None
+                        and len(self._committed_request_ids)
+                        >= self._committed_request_ids.maxlen
+                    ):
+                        evicted = self._committed_request_ids.popleft()
+                        self._committed_request_set.discard(evicted)
+                    self._committed_request_ids.append(request_id)
+                    self._committed_request_set.add(request_id)
+            elif self._request_states.get(request_id) == "COMMITTING":
+                self._request_states[request_id] = "RUNNING"
+
     def _end_cancellable_request(self, request_id: str | None) -> None:
         if request_id is None:
             return
         with self._cancel_lock:
             self._active_cancel_events.pop(request_id, None)
             self._active_request_closables.pop(request_id, None)
+            if self._request_states.get(request_id) != "COMMITTING":
+                self._request_states.pop(request_id, None)
 
     def _open_pinned_cloud_url(
         self,
@@ -7341,71 +7739,82 @@ class WorkspaceIntelligenceHub:
             ai_brief_updated = False
             kf_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
             os.chmod(kf_dir, 0o700)
-            os.replace(stage_dir, gen_dir)
             committed = False
+            commit_entered = False
             with self._db_lock:
+                self._raise_if_cancelled(
+                    clean_request_id, cancel_event, "已取消本次关键画面分析。"
+                )
                 conn = self._connect_write()
                 try:
-                    self._raise_if_cancelled(
+                    conn.execute("BEGIN IMMEDIATE")
+                    conn.execute(
+                        """
+                        INSERT INTO video_visual_analyses (
+                            video_id, source_hash, visual_summary_zh, visual_takeaways_json,
+                            frames_json, frame_count, informative_frame_count,
+                            provider, model, updated_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        ON CONFLICT(video_id) DO UPDATE SET
+                            source_hash = excluded.source_hash,
+                            visual_summary_zh = excluded.visual_summary_zh,
+                            visual_takeaways_json = excluded.visual_takeaways_json,
+                            frames_json = excluded.frames_json,
+                            frame_count = excluded.frame_count,
+                            informative_frame_count = excluded.informative_frame_count,
+                            provider = excluded.provider,
+                            model = excluded.model,
+                            updated_at = excluded.updated_at
+                        """,
+                        (
+                            video_id,
+                            source_hash,
+                            visual_summary_zh,
+                            takeaways_json,
+                            frames_json,
+                            len(hydrated_frames),
+                            informative_count,
+                            provider_label,
+                            model_label,
+                            updated_at,
+                        ),
+                    )
+                    brief_row = conn.execute(
+                        "SELECT obsidian_markdown FROM video_ai_briefs WHERE video_id = ?",
+                        (video_id,),
+                    ).fetchone()
+                    if brief_row is not None:
+                        analysis_obj = self._visual_analysis_from_row(
+                            conn.execute(
+                                "SELECT * FROM video_visual_analyses WHERE video_id = ?",
+                                (video_id,),
+                            ).fetchone(),
+                            video_id=video_id,
+                            project_root=self._project_root,
+                        )
+                        merged_md = self._inject_visual_section_into_markdown(
+                            str(brief_row["obsidian_markdown"] or ""),
+                            analysis_obj,
+                        )
+                        conn.execute(
+                            "UPDATE video_ai_briefs SET obsidian_markdown = ?, updated_at = ? WHERE video_id = ?",
+                            (merged_md, updated_at, video_id),
+                        )
+                        ai_brief_updated = True
+                    self._enter_commit_or_raise_cancelled(
                         clean_request_id, cancel_event, "已取消本次关键画面分析。"
                     )
-                    with conn:
-                        conn.execute(
-                            """
-                            INSERT INTO video_visual_analyses (
-                                video_id, source_hash, visual_summary_zh, visual_takeaways_json,
-                                frames_json, frame_count, informative_frame_count,
-                                provider, model, updated_at
-                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                            ON CONFLICT(video_id) DO UPDATE SET
-                                source_hash = excluded.source_hash,
-                                visual_summary_zh = excluded.visual_summary_zh,
-                                visual_takeaways_json = excluded.visual_takeaways_json,
-                                frames_json = excluded.frames_json,
-                                frame_count = excluded.frame_count,
-                                informative_frame_count = excluded.informative_frame_count,
-                                provider = excluded.provider,
-                                model = excluded.model,
-                                updated_at = excluded.updated_at
-                            """,
-                            (
-                                video_id,
-                                source_hash,
-                                visual_summary_zh,
-                                takeaways_json,
-                                frames_json,
-                                len(hydrated_frames),
-                                informative_count,
-                                provider_label,
-                                model_label,
-                                updated_at,
-                            ),
-                        )
-                        brief_row = conn.execute(
-                            "SELECT obsidian_markdown FROM video_ai_briefs WHERE video_id = ?",
-                            (video_id,),
-                        ).fetchone()
-                        if brief_row is not None:
-                            analysis_obj = self._visual_analysis_from_row(
-                                conn.execute(
-                                    "SELECT * FROM video_visual_analyses WHERE video_id = ?",
-                                    (video_id,),
-                                ).fetchone(),
-                                video_id=video_id,
-                                project_root=self._project_root,
-                            )
-                            merged_md = self._inject_visual_section_into_markdown(
-                                str(brief_row["obsidian_markdown"] or ""),
-                                analysis_obj,
-                            )
-                            conn.execute(
-                                "UPDATE video_ai_briefs SET obsidian_markdown = ?, updated_at = ? WHERE video_id = ?",
-                                (merged_md, updated_at, video_id),
-                            )
-                            ai_brief_updated = True
+                    commit_entered = True
+                    os.replace(stage_dir, gen_dir)
+                    conn.commit()
                     committed = True
+                    self._finish_commit(clean_request_id, succeeded=True)
                     self._cleanup_stale_keyframe_generations_locked(conn, video_id)
                 except BaseException:
+                    with contextlib.suppress(sqlite3.Error):
+                        conn.rollback()
+                    if commit_entered and not committed:
+                        self._finish_commit(clean_request_id, succeeded=False)
                     if not committed and gen_dir.exists():
                         shutil.rmtree(gen_dir, ignore_errors=True)
                     raise
@@ -9776,31 +10185,46 @@ class WorkspaceIntelligenceHub:
                 clean_request_id, cancel_event, "已取消本次跨来源提问。"
             )
             conn = self._connect_write()
+            committed = False
+            commit_entered = False
             try:
-                with conn:
-                    conn.execute(
-                        """
-                        INSERT INTO research_qa_sessions (
-                            session_id, question, answer_zh, key_takeaways_json,
-                            action_items_json, citations_json, video_count,
-                            provider, model, obsidian_markdown, created_at, scope_json
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                        """,
-                        (
-                            session_id,
-                            question,
-                            answer_zh,
-                            json.dumps(takeaways, ensure_ascii=False),
-                            json.dumps(actions, ensure_ascii=False),
-                            json.dumps(hydrated_citations, ensure_ascii=False),
-                            len(distinct_vids),
-                            provider_label,
-                            model_label,
-                            obsidian_md,
-                            created_at,
-                            json.dumps(scope_meta, ensure_ascii=False),
-                        ),
-                    )
+                conn.execute("BEGIN IMMEDIATE")
+                conn.execute(
+                    """
+                    INSERT INTO research_qa_sessions (
+                        session_id, question, answer_zh, key_takeaways_json,
+                        action_items_json, citations_json, video_count,
+                        provider, model, obsidian_markdown, created_at, scope_json
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        session_id,
+                        question,
+                        answer_zh,
+                        json.dumps(takeaways, ensure_ascii=False),
+                        json.dumps(actions, ensure_ascii=False),
+                        json.dumps(hydrated_citations, ensure_ascii=False),
+                        len(distinct_vids),
+                        provider_label,
+                        model_label,
+                        obsidian_md,
+                        created_at,
+                        json.dumps(scope_meta, ensure_ascii=False),
+                    ),
+                )
+                self._enter_commit_or_raise_cancelled(
+                    clean_request_id, cancel_event, "已取消本次跨来源提问。"
+                )
+                commit_entered = True
+                conn.commit()
+                committed = True
+                self._finish_commit(clean_request_id, succeeded=True)
+            except BaseException:
+                with contextlib.suppress(sqlite3.Error):
+                    conn.rollback()
+                if commit_entered and not committed:
+                    self._finish_commit(clean_request_id, succeeded=False)
+                raise
             finally:
                 conn.close()
 
@@ -13423,6 +13847,34 @@ class WorkspaceIntelligenceHub:
             lines.append(body)
         return "\n".join(lines).rstrip()
 
+    @staticmethod
+    def _extract_research_session_video_ids(dto: Mapping[str, Any]) -> set[str]:
+        vids: set[str] = set()
+        raw_citations = dto.get("citations")
+        if isinstance(raw_citations, Sequence) and not isinstance(raw_citations, (str, bytes)):
+            for item in raw_citations:
+                if isinstance(item, Mapping):
+                    vid = str(item.get("video_id") or "").strip()
+                    if vid:
+                        vids.add(vid)
+        raw_scope = dto.get("scope")
+        if isinstance(raw_scope, Mapping):
+            raw_vids = raw_scope.get("video_ids")
+            if isinstance(raw_vids, Sequence) and not isinstance(raw_vids, (str, bytes)):
+                for raw_vid in raw_vids:
+                    vid = str(raw_vid or "").strip()
+                    if vid:
+                        vids.add(vid)
+            for key in ("covered_sources", "related_excerpts"):
+                items = raw_scope.get(key)
+                if isinstance(items, Sequence) and not isinstance(items, (str, bytes)):
+                    for item in items:
+                        if isinstance(item, Mapping):
+                            vid = str(item.get("video_id") or "").strip()
+                            if vid:
+                                vids.add(vid)
+        return vids
+
     def build_obsidian_vault_zip(
         self,
         *,
@@ -13494,6 +13946,11 @@ class WorkspaceIntelligenceHub:
             ),
             reverse=True,
         )
+        allowed_video_ids = {
+            str(b.get("video_id") or "").strip()
+            for b in selected_briefs
+            if str(b.get("video_id") or "").strip()
+        }
 
         weekly_rows: list[dict[str, str]] = []
         qa_rows: list[dict[str, Any]] = []
@@ -13568,6 +14025,10 @@ class WorkspaceIntelligenceHub:
                     "FROM research_qa_sessions ORDER BY created_at DESC, rowid DESC"
                 ).fetchall():
                     dto = self._row_to_research_session_dto(qrow)
+                    if clean_scope != "all":
+                        session_vids = self._extract_research_session_video_ids(dto)
+                        if not session_vids or not session_vids.issubset(allowed_video_ids):
+                            continue
                     md = str(dto.get("obsidian_markdown") or "").strip()
                     if md:
                         qa_rows.append(
@@ -14091,7 +14552,12 @@ class WorkspaceIntelligenceHub:
 
     @staticmethod
     def _build_whisper_https_opener() -> urllib.request.OpenerDirector:
-        return urllib.request.build_opener(_StrictHttpsRedirectHandler())
+        return urllib.request.build_opener(
+            urllib.request.ProxyHandler({}),
+            _RejectHttpHandler(),
+            _PinnedHTTPSHandler(),
+            _StrictHttpsRedirectHandler(),
+        )
 
     def _download_hf_repo_via_urllib(
         self,
@@ -14273,21 +14739,6 @@ class WorkspaceIntelligenceHub:
         mirror: str,
         report: Callable[[dict[str, object]], None],
     ) -> Path:
-        use_hf_hub = True
-        HfApi: Any = None
-        hf_hub_download: Any = None
-        try:
-            from huggingface_hub import (  # type: ignore[import-not-found]
-                HfApi as _HfApi,
-            )
-            from huggingface_hub import (
-                hf_hub_download as _hf_hub_download,
-            )
-            HfApi = _HfApi
-            hf_hub_download = _hf_hub_download
-        except ModuleNotFoundError:
-            use_hf_hub = False
-
         endpoints = _WHISPER_MIRROR_ORDER[mirror]
         models_root = self._project_root / ".local-transcription" / "models"
         models_root.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -14299,53 +14750,12 @@ class WorkspaceIntelligenceHub:
             staging_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
             report({"mirror_used": endpoint, "current_file": f"连接 {endpoint}…"})
             try:
-                if use_hf_hub and HfApi is not None and hf_hub_download is not None:
-                    api = HfApi(endpoint=endpoint)
-                    repo_files = [
-                        str(name)
-                        for name in api.list_repo_files(repo_id=model_id, repo_type="model")
-                        if isinstance(name, str)
-                        and _SAFE_HF_REPO_FILE_RE.fullmatch(name) is not None
-                        and ".." not in name.split("/")
-                    ]
-                    selected = [
-                        name
-                        for name in repo_files
-                        if name == "config.json"
-                        or name.endswith((".safetensors", ".npz", ".json", ".tiktoken", ".txt"))
-                    ]
-                    if len(selected) > MAX_WHISPER_REPO_FILES:
-                        raise RuntimeError("模型仓库文件数量超出安全限制。")
-                    if "config.json" not in selected or not any(
-                        name.endswith((".safetensors", ".npz")) for name in selected
-                    ):
-                        raise RuntimeError("模型仓库缺少必要的权重或配置文件。")
-                    total_files = len(selected)
-                    report({"total_files": total_files, "completed_files": 0, "percent": 2})
-                    for idx, filename in enumerate(selected, start=1):
-                        report(
-                            {
-                                "current_file": filename,
-                                "completed_files": idx - 1,
-                                "total_files": total_files,
-                                "percent": min(95, max(2, round(((idx - 1) * 95) / total_files))),
-                            }
-                        )
-                        hf_hub_download(
-                            repo_id=model_id,
-                            filename=filename,
-                            repo_type="model",
-                            local_dir=str(staging_dir),
-                            local_files_only=False,
-                            endpoint=endpoint,
-                        )
-                else:
-                    self._download_hf_repo_via_urllib(
-                        endpoint=endpoint,
-                        model_id=model_id,
-                        staging_dir=staging_dir,
-                        report=report,
-                    )
+                self._download_hf_repo_via_urllib(
+                    endpoint=endpoint,
+                    model_id=model_id,
+                    staging_dir=staging_dir,
+                    report=report,
+                )
                 report({"state": "verifying", "current_file": "校验模型权重…", "percent": 98})
                 if not _validate_whisper_model_dir(staging_dir):
                     raise RuntimeError("下载的模型权重校验失败（文件损坏或截断），已自动清理并拒绝启用。")

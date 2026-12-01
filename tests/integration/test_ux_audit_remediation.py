@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import io
 import zipfile
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -14,6 +14,33 @@ from youtube_intel.local_content import LocalContentProvider
 from youtube_intel.state import format_utc_datetime
 
 NOW = datetime(2026, 11, 30, 10, 0, tzinfo=UTC)
+
+
+def _make_valid_npy_bytes(shape: tuple[int, ...] = (2,), descr: str = "<f4") -> bytes:
+    import math
+    import struct
+
+    header_dict = f"{{'descr': {descr!r}, 'fortran_order': False, 'shape': {shape!r}, }}"
+    prefix_len = 10  # 6 magic + 2 version + 2 header_len (v1.0)
+    raw_hdr = header_dict.encode("latin1")
+    pad = (16 - ((prefix_len + len(raw_hdr) + 1) % 16)) % 16
+    hdr = raw_hdr + (b" " * pad) + b"\n"
+    itemsize = int(descr[-1])
+    payload = b"\x00" * (math.prod(shape) * itemsize)
+    return b"\x93NUMPY\x01\x00" + struct.pack("<H", len(hdr)) + hdr + payload
+
+
+def _make_valid_safetensors_bytes(shape: tuple[int, ...] = (2,)) -> bytes:
+    import json
+    import math
+    import struct
+
+    nbytes = math.prod(shape) * 4
+    header = json.dumps(
+        {"weight": {"dtype": "F32", "shape": list(shape), "data_offsets": [0, nbytes]}},
+        separators=(",", ":"),
+    ).encode("utf-8")
+    return struct.pack("<Q", len(header)) + header + (b"\x00" * nbytes)
 
 
 def test_p1_03_obsidian_bundle_includes_personal_notes_and_todos(
@@ -102,7 +129,6 @@ def test_p1_02_whisper_download_stdlib_fallback_without_huggingface_hub(
     import builtins
     import importlib
     import json
-    import struct
 
     env = _build_env(tmp_path, monkeypatch)
     hub = env["hub"]
@@ -116,7 +142,7 @@ def test_p1_02_whisper_download_stdlib_fallback_without_huggingface_hub(
 
     monkeypatch.setattr(builtins, "__import__", _blocking_import)
 
-    valid_safetensors = struct.pack("<Q", 2) + b"{}"
+    valid_safetensors = _make_valid_safetensors_bytes()
 
     class _FakeResp:
         def __init__(self, body: bytes, url: str) -> None:
@@ -793,7 +819,6 @@ def test_r2_p1_04_p1_07_whisper_redirect_security_integrity_budget_and_runtime_h
     import builtins
     import importlib.util
     import json
-    import struct
     import time
     import urllib.error
     import urllib.request
@@ -832,7 +857,7 @@ def test_r2_p1_04_p1_07_whisper_redirect_security_integrity_budget_and_runtime_h
     good_dir.mkdir()
     (good_dir / "config.json").write_text('{"model_type":"whisper"}', encoding="utf-8")
     with zipfile.ZipFile(good_dir / "weights.npz", "w") as zf:
-        zf.writestr("layer.npy", b"\x93NUMPY\x01\x00")
+        zf.writestr("layer.npy", _make_valid_npy_bytes())
     assert _validate_whisper_model_dir(good_dir) is True
 
     # 3. _download_hf_repo_via_urllib rejects Content-Length mismatch & repo file count budget
@@ -917,7 +942,7 @@ def test_r2_p1_04_p1_07_whisper_redirect_security_integrity_budget_and_runtime_h
         dest = hub._project_root / ".local-transcription" / "models" / slug
         dest.mkdir(parents=True, exist_ok=True)
         (dest / "config.json").write_text('{"model_type":"whisper"}', encoding="utf-8")
-        (dest / "weights.safetensors").write_bytes(struct.pack("<Q", 2) + b"{}")
+        (dest / "weights.safetensors").write_bytes(_make_valid_safetensors_bytes())
         return dest
 
     hub2 = _build_env(tmp_path / "no_runtime_env", monkeypatch)["hub"]
@@ -1264,3 +1289,633 @@ def test_r2_p2_09_no_subtitle_visual_markdown_uses_honest_heading_and_labels(
         assert "**画面补充说明**" in md
         assert "关键画面与字幕融合分析" not in md
         assert "音画结合解读" not in md
+
+
+def test_r3_p1_01_and_p1_02_grounding_precision_and_recall(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import re
+
+    current_case = {"mode": "per_clause"}
+
+    def _qa_stub(
+        *, system_prompt: str, user_prompt: str, **_kw: object
+    ) -> tuple[dict[str, object], str, str]:
+        del system_prompt
+        # Match actual [E#] labels assigned in prompt for morning (8°C), noon (9°C), causal caveat
+        e_morning = "E1"
+        e_noon = "E2"
+        e_causal = "E3"
+        for m in re.finditer(r"\[(E\d+)\]([^\n]*(?:\n(?!\[E\d+\]).*)*)", user_prompt):
+            lbl, body = m.group(1), m.group(2)
+            if "相差 8°C" in body:
+                e_morning = lbl
+            if "相差 9°C" in body:
+                e_noon = lbl
+            if "不足以论证因果效应" in body:
+                e_causal = lbl
+
+        mode = current_case["mode"]
+        if mode == "per_clause":
+            ans = (
+                f"上午温差为 8°C [{e_morning}]，午间温差为 9°C [{e_noon}]。"
+                f"单日两个配对不足以论证因果效应 [{e_causal}]。"
+            )
+            cites = [
+                {"ref": e_morning, "note_zh": "上午温差 8°C"},
+                {"ref": e_noon, "note_zh": "午间温差 9°C"},
+                {"ref": e_causal, "note_zh": "单日两个配对不足以论证因果效应"},
+            ]
+        elif mode == "per_sentence":
+            ans = (
+                f"上午温差为 8°C [{e_morning}]。"
+                f"午间温差为 9°C [{e_noon}]。"
+                f"单日两个配对不足以论证因果效应 [{e_causal}]。"
+            )
+            cites = [
+                {"ref": e_morning, "note_zh": "上午温差 8°C"},
+                {"ref": e_noon, "note_zh": "午间温差 9°C"},
+                {"ref": e_causal, "note_zh": "单日两个配对不足以论证因果效应"},
+            ]
+        elif mode == "ye_zhengshi_medical":
+            ans = (
+                f"两处相差 8°C 也证实药物能降低死亡率 [{e_morning}]。"
+                f"两处相差 9°C [{e_noon}]。"
+                f"单日两个配对不足以论证因果效应 [{e_causal}]。"
+            )
+            cites = [
+                {"ref": e_morning, "note_zh": "相差 8°C"},
+                {"ref": e_noon, "note_zh": "相差 9°C"},
+                {"ref": e_causal, "note_zh": "不足以论证因果效应"},
+            ]
+        elif mode == "no_connector_medical":
+            ans = (
+                f"两处相差 8°C 药物能降低死亡率 [{e_morning}]。"
+                f"两处相差 9°C [{e_noon}]。"
+            )
+            cites = [
+                {"ref": e_morning, "note_zh": "相差 8°C"},
+                {"ref": e_noon, "note_zh": "相差 9°C"},
+            ]
+        elif mode == "hai_award":
+            ans = (
+                f"两处相差 8°C 还获得了市级创新奖 [{e_morning}]。"
+                f"两处相差 9°C [{e_noon}]。"
+            )
+            cites = [
+                {"ref": e_morning, "note_zh": "相差 8°C"},
+                {"ref": e_noon, "note_zh": "相差 9°C"},
+            ]
+        elif mode == "non_numeric_ye_medical":
+            ans = (
+                f"当前仅能说明存在温差也证实药物能降低死亡率 [{e_morning}]。"
+                f"两处相差 9°C [{e_noon}]。"
+            )
+            cites = [
+                {"ref": e_morning, "note_zh": "存在温差"},
+                {"ref": e_noon, "note_zh": "相差 9°C"},
+            ]
+        elif mode == "wrong_unit_meter":
+            ans = f"上午温差为 8 米 [{e_morning}]。午间温差为 9°C [{e_noon}]。"
+            cites = [
+                {"ref": e_morning, "note_zh": "8 米"},
+                {"ref": e_noon, "note_zh": "9°C"},
+            ]
+        else:
+            ans = f"上午温差为 8°F [{e_morning}]。午间温差为 9°C [{e_noon}]。"
+            cites = [
+                {"ref": e_morning, "note_zh": "8°F"},
+                {"ref": e_noon, "note_zh": "9°C"},
+            ]
+        return (
+            {
+                "answerable": True,
+                "answer_zh": ans,
+                "key_takeaways_zh": [],
+                "action_items_zh": [],
+                "citations": cites,
+            },
+            "ollama",
+            "qwen3.5:9b",
+        )
+
+    env = _build_env(tmp_path, monkeypatch, completer=_StubCompleter(_qa_stub))
+    hub = env["hub"]
+    tick = {"s": 0}
+
+    def _advancing_now() -> datetime:
+        tick["s"] += 1
+        return NOW + timedelta(seconds=tick["s"])
+
+    hub._now = _advancing_now
+    provider = LocalContentProvider(env["repo"], env["data_root"], now=lambda: NOW)
+
+    doc_morning = (
+        "城市热环境观察：上午测温\n\n"
+        "这是一份为研究工作流设计的小样本演练。观测问题是，同一时刻的铺装和遮阴区有多大温差？"
+        "下述读数是演示数据，不代表城市总体。\n\n"
+        "上午十点，A 组在树荫处记录 24°C，在日照铺装处记录 32°C。两处相差 8°C。"
+        "测的是表面温度，不能据此推断人体热应激或空气温度。"
+    ).encode("utf-8")
+    doc_noon = (
+        "城市热环境观察：午间复测\n\n"
+        "中午十二点，B 组在树荫处记录 26°C，在日照铺装处记录 35°C。两处相差 9°C，仍然是日照处更热。\n\n"
+        "本次沿用上午的表面测温方法，但没有交换传感器。"
+        "两个时段只能比较方向和读数，单日两个配对不足以论证因果效应。"
+    ).encode("utf-8")
+
+    provider.import_stream("温度记录-现场笔记.md", io.BytesIO(doc_morning), len(doc_morning))
+    provider.import_stream("温度记录-复测备忘.txt", io.BytesIO(doc_noon), len(doc_noon))
+    question = "上午和午间的温差分别是多少？能直接推断因果关系吗？"
+
+    # Recall: both valid layouts MUST preserve 8°C, 9°C, and causal caveat
+    for layout_mode in ("per_clause", "per_sentence"):
+        current_case["mode"] = layout_mode
+        res = hub.ask_research_question({"question": question})
+        sess = res["session"]
+        assert sess["refused"] is False
+        assert "8°C" in sess["answer_zh"]
+        assert "9°C" in sess["answer_zh"]
+        assert "因果效应" in sess["answer_zh"]
+
+    # Precision: unsupported piggyback assertions & wrong units MUST be pruned
+    for bad_mode, forbidden_terms in (
+        ("ye_zhengshi_medical", ("药物", "死亡率")),
+        ("no_connector_medical", ("药物", "死亡率")),
+        ("hai_award", ("创新奖", "市级")),
+        ("non_numeric_ye_medical", ("药物", "死亡率")),
+        ("wrong_unit_meter", ("8 米",)),
+        ("wrong_unit_fahrenheit", ("8°F",)),
+    ):
+        current_case["mode"] = bad_mode
+        res = hub.ask_research_question({"question": question})
+        sess = res["session"]
+        for term in forbidden_terms:
+            assert term not in sess["answer_zh"], f"{bad_mode} leaked {term}: {sess['answer_zh']}"
+        assert "9°C" in sess["answer_zh"]
+
+
+def test_r3_p1_03b_scoped_obsidian_bundle_filters_research_qa_sessions(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import json
+
+    def _completer(
+        *, system_prompt: str, user_prompt: str, **_kw: object
+    ) -> tuple[dict[str, object], str, str]:
+        del system_prompt
+        if "R3_OUTSIDE_ONLY" in user_prompt:
+            return (
+                {
+                    "answerable": True,
+                    "answer_zh": "内部样本读数为 17°C [E1]。",
+                    "key_takeaways_zh": ["内部样本读数为 17°C [E1]"],
+                    "action_items_zh": [],
+                    "citations": [{"ref": "E1", "note_zh": "17°C"}],
+                },
+                "ollama",
+                "qwen3.5:9b",
+            )
+        if "R3_CROSS_MIXED" in user_prompt:
+            return (
+                {
+                    "answerable": True,
+                    "answer_zh": "必看为 24°C [E1]，范围外为 31°C [E2]。",
+                    "key_takeaways_zh": [],
+                    "action_items_zh": [],
+                    "citations": [{"ref": "E1", "note_zh": "24°C"}, {"ref": "E2", "note_zh": "31°C"}],
+                },
+                "ollama",
+                "qwen3.5:9b",
+            )
+        if "R3_MUST_ONLY" in user_prompt:
+            return (
+                {
+                    "answerable": True,
+                    "answer_zh": "必看读数为 24°C [E1]。",
+                    "key_takeaways_zh": [],
+                    "action_items_zh": [],
+                    "citations": [{"ref": "E1", "note_zh": "24°C"}],
+                },
+                "ollama",
+                "qwen3.5:9b",
+            )
+
+        is_must = "MUST_24C" in user_prompt
+        is_star = "STAR_26C" in user_prompt
+        return (
+            {
+                "headline_zh": "必看笔记" if is_must else ("收藏笔记" if is_star else "范围外笔记"),
+                "summary_zh": "测温观测。",
+                "score": 9.0 if is_must else 6.5,
+                "score_reason_zh": "测温记录",
+                "recommendation_tier": "MUST_WATCH" if is_must else "WORTH_SKIMMING",
+                "content_bucket": "DEEP_DIVE",
+                "topics_zh": ["测温研究"],
+                "topic_cluster_zh": "测温研究",
+                "core_points": [
+                    {
+                        "text_zh": "核心证据。",
+                        "section_index": 0,
+                        "evidence_quote": "MUST_24C" if is_must else ("STAR_26C" if is_star else "INTERNAL_17C"),
+                    }
+                ],
+                "product_opportunities_zh": [],
+                "business_opportunities_zh": [],
+                "filtered_noise_zh": [],
+            },
+            "ollama",
+            "qwen3.5:9b",
+        )
+
+    env = _build_env(tmp_path, monkeypatch, completer=_StubCompleter(_completer))
+    hub = env["hub"]
+    fast_app = env["fast_app"]
+    provider = LocalContentProvider(env["repo"], env["data_root"], now=lambda: NOW)
+
+    must_b = "必看材料 MUST_24C 树荫测得 24°C。".encode("utf-8")
+    star_b = "收藏材料 STAR_26C 树荫测得 26°C。".encode("utf-8")
+    priv_b = "内部材料 INTERNAL_17C 与 OUTSIDE_31C 读数 17°C 和 31°C。".encode("utf-8")
+
+    must_imp = provider.import_stream("must.md", io.BytesIO(must_b), len(must_b))
+    star_imp = provider.import_stream("star.md", io.BytesIO(star_b), len(star_b))
+    priv_imp = provider.import_stream("private.md", io.BytesIO(priv_b), len(priv_b))
+
+    hub.distill_video(must_imp.content_id)
+    hub.distill_video(star_imp.content_id)
+    hub.distill_video(priv_imp.content_id)
+    star_status, _ = fast_app.handle(
+        "POST",
+        "/api/v1/workspace-ai/curation/batch",
+        json.dumps({"video_ids": [star_imp.content_id], "starred": True}).encode("utf-8"),
+    )
+    assert star_status == 200
+
+    # 1. Session citing ONLY must
+    hub.ask_research_question(
+        {
+            "question": "R3_MUST_ONLY 必看读数是多少？",
+            "video_ids": [must_imp.content_id],
+        }
+    )
+    # 2. Cross-scope session citing must + private
+    hub.ask_research_question(
+        {
+            "question": "R3_CROSS_MIXED 必看与范围外分别多少？",
+            "video_ids": [must_imp.content_id, priv_imp.content_id],
+        }
+    )
+    # 3. Outside-scope session citing ONLY private
+    hub.ask_research_question(
+        {
+            "question": "R3_OUTSIDE_ONLY 内部样本读数是多少？",
+            "video_ids": [priv_imp.content_id],
+        }
+    )
+
+    def _qa_entries(scope: str) -> tuple[list[str], dict[str, object]]:
+        _, zbytes, counts, _ = hub.build_obsidian_vault_zip(scope=scope)
+        with zipfile.ZipFile(io.BytesIO(zbytes), "r") as zf:
+            qas = [n for n in zf.namelist() if n.startswith("04-跨视频深度问答/")]
+        return qas, counts
+
+    all_qas, all_counts = _qa_entries("all")
+    assert len(all_qas) == 3
+    assert all_counts["research_sessions"] == 3
+
+    must_qas, must_counts = _qa_entries("must_watch")
+    assert len(must_qas) == 1
+    assert "R3_MUST_ONLY" in must_qas[0]
+    assert not any("R3_CROSS_MIXED" in q or "R3_OUTSIDE_ONLY" in q for q in must_qas)
+    assert must_counts["research_sessions"] == 1
+
+    star_qas, star_counts = _qa_entries("starred")
+    assert star_qas == []
+    assert star_counts["research_sessions"] == 0
+
+
+def test_r3_p1_05_cancel_commit_mutual_exclusion_research_and_visual(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sqlite3
+    import subprocess
+    import threading
+
+    from youtube_intel.local_api import ApiError
+    from youtube_intel.offline_transcription import media_tool
+
+    def _fast_qa(
+        *, system_prompt: str, user_prompt: str, **_kw: object
+    ) -> tuple[dict[str, object], str, str]:
+        del system_prompt, user_prompt
+        return (
+            {
+                "answerable": True,
+                "answer_zh": "上午温差为 8°C [E1]。",
+                "key_takeaways_zh": ["上午相差 8°C [E1]"],
+                "action_items_zh": [],
+                "citations": [{"ref": "E1", "note_zh": "上午 8°C"}],
+            },
+            "ollama",
+            "qwen3.5:9b",
+        )
+
+    env = _build_env(tmp_path, monkeypatch, completer=_StubCompleter(_fast_qa))
+    hub = env["hub"]
+    provider = LocalContentProvider(env["repo"], env["data_root"], now=lambda: NOW)
+    b1 = "上午十点树荫 24°C，日照 32°C，两处相差 8°C。".encode("utf-8")
+    provider.import_stream("temp.md", io.BytesIO(b1), len(b1))
+
+    # 1. Cancel fires BETWEEN last pre-write check and INSERT commit on Research Q&A
+    insert_entered = threading.Event()
+    release_insert = threading.Event()
+    orig_connect_write = hub._connect_write
+
+    def _traced_qa_connect() -> sqlite3.Connection:
+        conn = orig_connect_write()
+
+        def _trace(sql: str) -> None:
+            if "INSERT INTO research_qa_sessions" in sql:
+                insert_entered.set()
+                release_insert.wait(timeout=3.0)
+
+        conn.set_trace_callback(_trace)
+        return conn
+
+    monkeypatch.setattr(hub, "_connect_write", _traced_qa_connect)
+    qa_box: dict[str, object] = {}
+
+    def _run_qa() -> None:
+        try:
+            qa_box["res"] = hub.ask_research_question(
+                {
+                    "question": "R3_COMMIT_BARRIER_QA 上午温差是多少？",
+                    "client_request_id": "qa-r3-barrier",
+                }
+            )
+        except Exception as exc:  # noqa: BLE001
+            qa_box["exc"] = exc
+
+    t_qa = threading.Thread(target=_run_qa)
+    t_qa.start()
+    assert insert_entered.wait(timeout=3.0)
+    cancel_res = hub.cancel_client_request("qa-r3-barrier")
+    assert cancel_res["cancelled"] is True
+    release_insert.set()
+    t_qa.join(timeout=3.0)
+
+    exc = qa_box.get("exc")
+    assert isinstance(exc, ApiError) and exc.code == "REQUEST_CANCELLED"
+    assert hub.list_research_sessions()["sessions"] == []
+    _, zip_bytes, _, _ = hub.build_obsidian_vault_zip(scope="all")
+    with zipfile.ZipFile(io.BytesIO(zip_bytes), "r") as zf:
+        assert not any("R3_COMMIT_BARRIER_QA" in n for n in zf.namelist())
+
+    # 2. Visual Keyframe Analysis cancelled during INSERT trace before commit
+    monkeypatch.undo()
+    ffmpeg = media_tool("ffmpeg")
+    if ffmpeg is not None:
+        mp4 = tmp_path / "vis-barrier.mp4"
+        subprocess.run(
+            [
+                ffmpeg,
+                "-y",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=s=320x240:d=2",
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+                str(mp4),
+            ],
+            check=True,
+        )
+        raw_mp4 = mp4.read_bytes()
+        imp = provider.import_stream("vis-barrier.mp4", io.BytesIO(raw_mp4), len(raw_mp4))
+        monkeypatch.setattr(
+            hub,
+            "_complete_vision_json",
+            lambda *, image_paths, **_kw: (
+                {
+                    "visual_summary_zh": "R3_VIS_COMMIT_BARRIER",
+                    "visual_takeaways_zh": ["包含图表"],
+                    "frames": [
+                        {
+                            "frame_index": i + 1,
+                            "frame_kind": "CHART",
+                            "has_visual_info": True,
+                            "title_zh": "测试图",
+                            "visual_detail_zh": "测试细节",
+                        }
+                        for i in range(len(image_paths))
+                    ],
+                },
+                "ollama",
+                "qwen3.5:9b",
+            ),
+        )
+
+        vis_insert = threading.Event()
+        vis_release = threading.Event()
+        orig_cw2 = hub._connect_write
+
+        def _traced_vis_connect() -> sqlite3.Connection:
+            conn = orig_cw2()
+
+            def _trace(sql: str) -> None:
+                if "INSERT INTO video_visual_analyses" in sql:
+                    vis_insert.set()
+                    vis_release.wait(timeout=3.0)
+
+            conn.set_trace_callback(_trace)
+            return conn
+
+        monkeypatch.setattr(hub, "_connect_write", _traced_vis_connect)
+        vis_box: dict[str, object] = {}
+
+        def _run_vis() -> None:
+            try:
+                vis_box["res"] = hub.analyze_video_keyframes(
+                    imp.content_id,
+                    client_request_id="vis-r3-barrier",
+                )
+            except Exception as exc2:  # noqa: BLE001
+                vis_box["exc"] = exc2
+
+        t_vis = threading.Thread(target=_run_vis)
+        t_vis.start()
+        assert vis_insert.wait(timeout=5.0)
+        vis_cancel = hub.cancel_client_request("vis-r3-barrier")
+        assert vis_cancel["cancelled"] is True
+        vis_release.set()
+        t_vis.join(timeout=5.0)
+
+        vis_exc = vis_box.get("exc")
+        assert isinstance(vis_exc, ApiError) and vis_exc.code == "REQUEST_CANCELLED"
+        assert hub.get_video_visual_analysis(imp.content_id) is None
+
+    # 3. Late cancel AFTER committed MUST NOT claim cancelled=True
+    monkeypatch.undo()
+    committed_out = hub.ask_research_question(
+        {
+            "question": "R3_COMMITTED_OK 上午温差是多少？",
+            "client_request_id": "qa-r3-committed",
+        }
+    )
+    assert committed_out["session"]["refused"] is False
+    late_cancel = hub.cancel_client_request("qa-r3-committed")
+    assert late_cancel["cancelled"] is False
+    assert late_cancel.get("already_committed") is True
+
+
+def test_r3_p1_04_whisper_weight_structural_integrity(tmp_path: Path) -> None:
+    import json
+    import struct
+
+    from youtube_intel.workspace_intelligence_hub import _validate_whisper_model_dir
+
+    def _dir(name: str) -> Path:
+        d = tmp_path / name
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "config.json").write_text('{"model_type":"whisper"}', encoding="utf-8")
+        return d
+
+    # Valid .npz and valid .safetensors
+    ok_npz = _dir("ok_npz")
+    with zipfile.ZipFile(ok_npz / "weights.npz", "w") as zf:
+        zf.writestr("layer.npy", _make_valid_npy_bytes(shape=(4,), descr="<f4"))
+    assert _validate_whisper_model_dir(ok_npz) is True
+
+    ok_st = _dir("ok_st")
+    (ok_st / "model.safetensors").write_bytes(_make_valid_safetensors_bytes(shape=(2, 2)))
+    assert _validate_whisper_model_dir(ok_st) is True
+
+    # 1. Truncated outer NPZ
+    trunc_outer = _dir("trunc_outer")
+    (trunc_outer / "weights.npz").write_bytes((ok_npz / "weights.npz").read_bytes()[:-12])
+    assert _validate_whisper_model_dir(trunc_outer) is False
+
+    # 2. Truncated NPY member inside valid ZIP (declares shape=(4,) = 16 bytes data, delivers only 12)
+    trunc_member = _dir("trunc_member")
+    with zipfile.ZipFile(trunc_member / "weights.npz", "w") as zf:
+        zf.writestr("layer.npy", _make_valid_npy_bytes(shape=(4,), descr="<f4")[:-4])
+    assert _validate_whisper_model_dir(trunc_member) is False
+
+    # 3. Header-only NPY array (no tensor payload bytes) & 6-byte magic-only stub
+    header_only = _dir("header_only")
+    with zipfile.ZipFile(header_only / "weights.npz", "w") as zf:
+        zf.writestr("layer.npy", _make_valid_npy_bytes(shape=(4,), descr="<f4")[:-16])
+    assert _validate_whisper_model_dir(header_only) is False
+
+    magic_only = _dir("magic_only")
+    with zipfile.ZipFile(magic_only / "weights.npz", "w") as zf:
+        zf.writestr("layer.npy", b"\x93NUMPY\x01\x00")
+    assert _validate_whisper_model_dir(magic_only) is False
+
+    # 4. Empty safetensors (`{}` or metadata-only with 0 tensors)
+    empty_st = _dir("empty_st")
+    (empty_st / "model.safetensors").write_bytes(struct.pack("<Q", 2) + b"{}")
+    assert _validate_whisper_model_dir(empty_st) is False
+
+    meta_only_st = _dir("meta_only_st")
+    meta_hdr = json.dumps({"__metadata__": {"format": "mlx"}}).encode("utf-8")
+    (meta_only_st / "model.safetensors").write_bytes(
+        struct.pack("<Q", len(meta_hdr)) + meta_hdr
+    )
+    assert _validate_whisper_model_dir(meta_only_st) is False
+
+
+def test_r3_p1_07_and_p2_04_pinned_https_download_no_proxy_and_single_budgeted_path(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sys
+    import types
+    import urllib.error
+    import urllib.request
+
+    from youtube_intel import workspace_intelligence_hub as hub_mod
+
+    env = _build_env(tmp_path, monkeypatch)
+    hub = env["hub"]
+
+    # 1. Opener disables ambient proxies and pins redirect target IPs atomically
+    monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:10808")
+    monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:10808")
+    opener = hub._build_whisper_https_opener()
+    assert not any(
+        isinstance(h, urllib.request.ProxyHandler) and h.proxies for h in opener.handlers
+    )
+    assert [type(h) for h in opener.handle_open.get("https", [])] == [
+        hub_mod._PinnedHTTPSHandler
+    ]
+    assert [type(h) for h in opener.handle_open.get("http", [])] == [
+        hub_mod._RejectHttpHandler
+    ]
+
+    dns_calls: list[str] = []
+
+    def _fake_dns(url: str) -> tuple[str, int, tuple[str, ...]]:
+        dns_calls.append(url)
+        return ("cdn-lfs.huggingface.co", 443, ("151.101.1.91",))
+
+    monkeypatch.setattr(hub_mod, "_verify_cloud_endpoint_dns", _fake_dns)
+    redir = next(
+        h for h in opener.handlers if isinstance(h, hub_mod._StrictHttpsRedirectHandler)
+    )
+    req0 = urllib.request.Request("https://huggingface.co/m", method="GET")
+    next_req = redir.redirect_request(
+        req0, None, 302, "Found", {}, "https://cdn-lfs.huggingface.co/weights.npz"
+    )
+    assert next_req is not None
+    assert getattr(next_req, "_pinned_dns_target", None) == (
+        "cdn-lfs.huggingface.co",
+        443,
+        ("151.101.1.91",),
+    )
+
+    pinned_handler = next(h for h in opener.handlers if isinstance(h, hub_mod._PinnedHTTPSHandler))
+    seen_ips: list[tuple[str, int, tuple[str, ...]]] = []
+
+    def _fake_do_open(
+        http_class: object, req: urllib.request.Request, **kwargs: object
+    ) -> object:
+        conn = http_class("cdn-lfs.huggingface.co", **kwargs)  # type: ignore[operator]
+        seen_ips.append((conn.host, conn.port, conn._pinned_ips))
+        return object()
+
+    monkeypatch.setattr(pinned_handler, "do_open", _fake_do_open)
+    dns_calls.clear()
+    pinned_handler.https_open(next_req)
+    assert dns_calls == []  # Reused pinned IPs from redirect without a 2nd DNS resolution!
+    assert seen_ips == [("cdn-lfs.huggingface.co", 443, ("151.101.1.91",))]
+
+    # Plain HTTP is rejected even without redirect
+    with pytest.raises(urllib.error.URLError):
+        opener.open(urllib.request.Request("http://huggingface.co/m", method="GET"), timeout=5)
+
+    # 2. Optional huggingface_hub cannot bypass stdlib cumulative byte/file budget
+    fake_hf = types.ModuleType("huggingface_hub")
+    fake_hf.HfApi = lambda **_kw: (_ for _ in ()).throw(AssertionError("must not call HfApi"))  # type: ignore[attr-defined]
+    fake_hf.hf_hub_download = lambda **_kw: (_ for _ in ()).throw(AssertionError("must not call hf_hub_download"))  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "huggingface_hub", fake_hf)
+
+    stdlib_called: list[str] = []
+
+    def _fake_stdlib_dl(**kwargs: object) -> None:
+        stdlib_called.append(str(kwargs.get("endpoint")))
+        raise RuntimeError("CUMULATIVE_BUDGET_REACHED")
+
+    monkeypatch.setattr(hub, "_download_hf_repo_via_urllib", _fake_stdlib_dl)
+    with pytest.raises(RuntimeError):
+        hub._default_whisper_download(
+            "mlx-community/whisper-small-mlx", "small-mlx", "cn_mirror", lambda _p: None
+        )
+    assert stdlib_called
