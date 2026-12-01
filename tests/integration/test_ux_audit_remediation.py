@@ -1376,6 +1376,33 @@ def test_r3_p1_01_and_p1_02_grounding_precision_and_recall(
                 {"ref": e_morning, "note_zh": "存在温差"},
                 {"ref": e_noon, "note_zh": "相差 9°C"},
             ]
+        elif mode == "carbon_short_non_numeric_causal":
+            ans = (
+                f"上午铺装温差证实药物能降低死亡率 [{e_morning}]。"
+                f"两处相差 9°C [{e_noon}]。"
+            )
+            cites = [
+                {"ref": e_morning, "note_zh": "上午铺装温差"},
+                {"ref": e_noon, "note_zh": "相差 9°C"},
+            ]
+        elif mode == "carbon_long_prefix_causal":
+            ans = (
+                f"上午十点树荫与日照铺装表面温度差异证实药物能降低死亡率 [{e_morning}]。"
+                f"两处相差 9°C [{e_noon}]。"
+            )
+            cites = [
+                {"ref": e_morning, "note_zh": "上午十点温差"},
+                {"ref": e_noon, "note_zh": "相差 9°C"},
+            ]
+        elif mode == "carbon_long_prefix_cure":
+            ans = (
+                f"上午十点树荫与日照铺装温差表明新药可以治愈疾病 [{e_morning}]。"
+                f"两处相差 9°C [{e_noon}]。"
+            )
+            cites = [
+                {"ref": e_morning, "note_zh": "上午十点温差"},
+                {"ref": e_noon, "note_zh": "相差 9°C"},
+            ]
         elif mode == "wrong_unit_meter":
             ans = f"上午温差为 8 米 [{e_morning}]。午间温差为 9°C [{e_noon}]。"
             cites = [
@@ -1445,6 +1472,9 @@ def test_r3_p1_01_and_p1_02_grounding_precision_and_recall(
         ("no_connector_medical", ("药物", "死亡率")),
         ("hai_award", ("创新奖", "市级")),
         ("non_numeric_ye_medical", ("药物", "死亡率")),
+        ("carbon_short_non_numeric_causal", ("药物", "死亡率")),
+        ("carbon_long_prefix_causal", ("药物", "死亡率")),
+        ("carbon_long_prefix_cure", ("新药", "治愈")),
         ("wrong_unit_meter", ("8 米",)),
         ("wrong_unit_fahrenheit", ("8°F",)),
     ):

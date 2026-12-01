@@ -68,8 +68,112 @@ function mergeConflictDrafts(
     commonPrefixCount += 1;
   }
 
+  const isHeading = (line: string): boolean => /^#{1,6}\s+/.test(line.trim());
+  const parseSections = (
+    lines: string[],
+  ): Array<{ key: string | null; rawHeading: string | null; lines: string[] }> => {
+    const sections: Array<{
+      key: string | null;
+      rawHeading: string | null;
+      lines: string[];
+    }> = [];
+    let current: { key: string | null; rawHeading: string | null; lines: string[] } = {
+      key: null,
+      rawHeading: null,
+      lines: [],
+    };
+    for (const line of lines) {
+      if (isHeading(line)) {
+        if (current.key !== null || current.lines.length > 0) {
+          sections.push(current);
+        }
+        const trimmedHeading = line.trim();
+        current = {
+          key: trimmedHeading,
+          rawHeading: trimmedHeading,
+          lines: [],
+        };
+      } else {
+        current.lines.push(line);
+      }
+    }
+    if (current.key !== null || current.lines.length > 0) {
+      sections.push(current);
+    }
+    return sections;
+  };
+
+  const remoteSections = parseSections(remoteLines);
+  const localSections = parseSections(localLines);
+  const hasAnyHeading = remoteLines.some(isHeading) || localLines.some(isHeading);
+  const remoteHeadingKeys = new Set(
+    remoteSections.map((s) => s.key).filter((k): k is string => k !== null),
+  );
+  const hasSharedHeading = localSections.some(
+    (s) => s.key !== null && remoteHeadingKeys.has(s.key),
+  );
+
   let mergedText: string;
-  if (commonPrefixCount > 0) {
+  if (hasAnyHeading && (commonPrefixCount > 0 || hasSharedHeading)) {
+    const mergedSections = remoteSections.map((sec) => ({
+      key: sec.key,
+      rawHeading: sec.rawHeading,
+      lines: [...sec.lines],
+    }));
+    const sectionByKey = new Map<
+      string,
+      { key: string | null; rawHeading: string | null; lines: string[] }
+    >();
+    for (const sec of mergedSections) {
+      if (sec.key !== null && !sectionByKey.has(sec.key)) {
+        sectionByKey.set(sec.key, sec);
+      }
+    }
+    for (const localSec of localSections) {
+      let target:
+        | { key: string | null; rawHeading: string | null; lines: string[] }
+        | undefined;
+      if (localSec.key === null) {
+        target = mergedSections.find((s) => s.key === null);
+        if (!target) {
+          target = { key: null, rawHeading: null, lines: [] };
+          mergedSections.unshift(target);
+        }
+      } else {
+        target = sectionByKey.get(localSec.key);
+        if (!target) {
+          const added = {
+            key: localSec.key,
+            rawHeading: localSec.rawHeading,
+            lines: [...localSec.lines],
+          };
+          mergedSections.push(added);
+          sectionByKey.set(localSec.key, added);
+          continue;
+        }
+      }
+      const existingNonEmpty = new Set(
+        target.lines.map((l) => l.trim()).filter(Boolean),
+      );
+      for (const line of localSec.lines) {
+        const clean = line.trim();
+        if (!clean || existingNonEmpty.has(clean)) continue;
+        existingNonEmpty.add(clean);
+        target.lines.push(line);
+      }
+    }
+    const outputLines: string[] = [];
+    for (const sec of mergedSections) {
+      if (sec.rawHeading !== null) {
+        outputLines.push(sec.rawHeading);
+      }
+      outputLines.push(...sec.lines);
+    }
+    mergedText = outputLines
+      .join("\n")
+      .replace(/\n{3,}/g, "\n\n")
+      .trim();
+  } else if (commonPrefixCount > 0) {
     const sharedPrefix = remoteLines.slice(0, commonPrefixCount);
     const remoteTail = remoteLines.slice(commonPrefixCount);
     const trackHeading = (line: string, currentHeading: string): string =>

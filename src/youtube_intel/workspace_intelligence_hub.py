@@ -1641,7 +1641,7 @@ def _normalize_anchor_text(text: str) -> str:
     norm = _TREND_UP_RE.sub(" ", norm)
     norm = _TREND_DOWN_RE.sub(" ", norm)
     # Canonicalize tight synonyms before anchor/overlap checks
-    for src, dst in (("营收", "收入"), ("销售额", "销售"), ("共销售", "销售"), ("客单价", "售价"), ("价格", "售价"), ("revenue", "income"), ("sales", "sale")):
+    for src, dst in (("营收", "收入"), ("销售额", "销售"), ("共销售", "销售"), ("客单价", "售价"), ("价格", "售价"), ("午间", "中午"), ("revenue", "income"), ("sales", "sale")):
         norm = norm.replace(src, dst)
     return norm
 
@@ -2083,6 +2083,14 @@ _CAUSAL_EXTRAPOLATION_CLAIM_RE = re.compile(
     r"(?:证实|证明|说明|表明|显示|意味着|导致|引起|引发|治愈|批准|拨款|预算|死亡率?|疗效|药物|\b(?:proves?|proved|proving|confirms?|confirmed|confirming|causes?|caused|cures?|approved)\b)",
     re.IGNORECASE,
 )
+_HARD_EXTRAPOLATION_CLAIM_RE = re.compile(
+    r"(?:证实|证明|意味着|导致|引起|引发|治愈|批准|拨款|预算|死亡率?|疗效|药物|\b(?:proves?|proved|proving|confirms?|confirmed|confirming|causes?|caused|cures?|approved)\b)",
+    re.IGNORECASE,
+)
+_EXTRAPOLATION_VERB_SPLIT_RE = re.compile(
+    r"(?:证实|证明|意味着|导致|引起|引发|表明|显示|说明|\b(?:proves?|proved|proving|confirms?|confirmed|confirming|causes?|caused|cures?|approved)\b)",
+    re.IGNORECASE,
+)
 _RESIDUAL_ZH_NEUTRAL_RE = re.compile(
     r"(?:但是|不过|然而|而且|并且|以及|或者|还是|因为|所以|因此|虽然|如果|即使|只能|只能说|仅能|不能|无法|没有|并未|尚未|已经|目前|现在|当前|同时|另外|此外|其中|包括|关于|对于|根据|基于|按照|分别|两者|两处|两地|之间|相差|差异|差值|指出|提到|认为|表示|以上|以下|左右|大约|超过|多于|少于|容易|往往|通常|一般|比较|较为|足够|很|非常|仍然|依然|一直|继续|为|是|有|在|于|到|达|约|共|计|与|和|及|的|了|着|过|并|也|还|更|又|能|可|会|被|将|把|该|此|其|这|那|各|均|仅|只)"
 )
@@ -2178,16 +2186,10 @@ def _has_unsupported_residual_predicate(
         sub_chunks = [p.strip() for p in _COORDINATED_TAIL_SPLIT_RE.split(chunk) if p and p.strip()]
         raw_segments.extend(sub_chunks if len(sub_chunks) > 1 else [chunk])
 
-    for seg in raw_segments:
-        cleaned_seg = _LEADING_CONNECTOR_STRIP_RE.sub("", seg).strip()
-        if not cleaned_seg:
-            continue
-        if _LEADING_FRAMING_CLAUSE_RE.search(cleaned_seg) or _CITATION_FRAMING_LEADIN_RE.search(cleaned_seg):
-            continue
-        has_extrapolation = bool(_CAUSAL_EXTRAPOLATION_CLAIM_RE.search(cleaned_seg))
-        norm_seg = _normalize_anchor_text(cleaned_seg)
+    def _measure_uncovered(text_slice: str) -> tuple[int, int, int, int, int]:
+        norm_slice = _normalize_anchor_text(text_slice)
         # Neutralize common glue words BEFORE measuring uncovered CJK spans
-        residual_zh_source = _RESIDUAL_ZH_NEUTRAL_RE.sub(" ", norm_seg)
+        residual_zh_source = _RESIDUAL_ZH_NEUTRAL_RE.sub(" ", norm_slice)
         residual_zh_source = _META_STUB_WORDS_ZH_RE.sub(" ", residual_zh_source)
 
         covered_zh = 0
@@ -2214,24 +2216,52 @@ def _has_unsupported_residual_predicate(
 
         en_words_all = [
             w[:5]
-            for w in re.findall(r"[a-z]{3,}", norm_seg)
+            for w in re.findall(r"[a-z]{3,}", norm_slice)
             if w not in _GENERIC_STOPWORDS_EN
         ]
         total_en_words = len(en_words_all)
         seg_en_words = [w for w in en_words_all if w not in ev_en_stems]
+        return covered_zh, uncovered_zh, max_uncovered_span, len(seg_en_words), total_en_words
+
+    for seg in raw_segments:
+        cleaned_seg = _LEADING_CONNECTOR_STRIP_RE.sub("", seg).strip()
+        if not cleaned_seg:
+            continue
+        if _LEADING_FRAMING_CLAUSE_RE.search(cleaned_seg) or _CITATION_FRAMING_LEADIN_RE.search(cleaned_seg):
+            continue
+        has_extrapolation = bool(_CAUSAL_EXTRAPOLATION_CLAIM_RE.search(cleaned_seg))
+        covered_zh, uncovered_zh, max_uncovered_span, uncovered_en, total_en_words = _measure_uncovered(
+            cleaned_seg
+        )
         uncovered_ratio = uncovered_zh / max(1, covered_zh + uncovered_zh)
-        en_uncovered_ratio = len(seg_en_words) / max(1, total_en_words)
+        en_uncovered_ratio = uncovered_en / max(1, total_en_words)
 
         if has_extrapolation and (
             (uncovered_zh >= 3 and uncovered_ratio >= 0.50)
-            or (len(seg_en_words) >= 2 and en_uncovered_ratio >= 0.50)
+            or (uncovered_en >= 2 and en_uncovered_ratio >= 0.50)
         ):
             return True
+        if has_extrapolation:
+            m_verb = _EXTRAPOLATION_VERB_SPLIT_RE.search(cleaned_seg)
+            if m_verb is not None and m_verb.start() > 0:
+                tail_slice = cleaned_seg[m_verb.start() :]
+                t_cov, t_unc, _t_span, t_en_unc, t_en_tot = _measure_uncovered(tail_slice)
+                t_zh_ratio = t_unc / max(1, t_cov + t_unc)
+                t_en_ratio = t_en_unc / max(1, t_en_tot)
+                if _HARD_EXTRAPOLATION_CLAIM_RE.search(tail_slice):
+                    if (t_unc >= 3 and t_zh_ratio >= 0.50) or (
+                        t_en_unc >= 2 and t_en_ratio >= 0.50
+                    ):
+                        return True
+                elif (t_cov == 0 and t_unc >= 4) or (
+                    t_en_tot >= 3 and t_en_unc == t_en_tot
+                ):
+                    return True
         if uncovered_zh >= 4 and max_uncovered_span >= 4 and uncovered_ratio >= 0.60:
             return True
         if uncovered_zh >= 5 and covered_zh == 0:
             return True
-        if len(seg_en_words) >= 3 and en_uncovered_ratio >= 0.65:
+        if uncovered_en >= 3 and en_uncovered_ratio >= 0.65:
             return True
     return False
 
