@@ -1403,6 +1403,78 @@ def test_r3_p1_01_and_p1_02_grounding_precision_and_recall(
                 {"ref": e_morning, "note_zh": "上午十点温差"},
                 {"ref": e_noon, "note_zh": "相差 9°C"},
             ]
+        elif mode == "single_sentence_multi_fact_valid":
+            ans = (
+                f"上午十点树荫处 24°C 与日照铺装处 32°C 之间的温差为 8°C [{e_morning}]。"
+                f"午间十二点铺装（35°C）与树荫处（26°C）的温差为 9°C [{e_noon}]。"
+                f"单日两个配对不足以论证因果效应 [{e_causal}]。"
+            )
+            cites = [
+                {"ref": e_morning, "note_zh": "上午 8°C"},
+                {"ref": e_noon, "note_zh": "午间 9°C"},
+                {"ref": e_causal, "note_zh": "不足以论证因果效应"},
+            ]
+        elif mode == "ollama_paraphrase_recall":
+            ans = (
+                f"上午十点铺装与遮阴区表面温差为 8°C，该数据源自 A 组记录 [{e_morning}]。"
+                f"中午十二点，同一对比下的表面温差扩大至 9°C [{e_noon}]。"
+                f"由于仅基于单日两个配对数据且未交换传感器位置，无法论证日照导致升温的因果效应 [{e_causal}]。"
+            )
+            cites = [
+                {"ref": e_morning, "note_zh": "上午 8°C"},
+                {"ref": e_noon, "note_zh": "午间 9°C"},
+                {"ref": e_causal, "note_zh": "无法论证因果效应"},
+            ]
+        elif mode == "swapped_group_attribution":
+            ans = (
+                f"上午十点铺装与遮阴区表面温差为 8°C，该数据源自 B 组记录 [{e_morning}]。"
+                f"两处相差 9°C [{e_noon}]。"
+            )
+            cites = [
+                {"ref": e_morning, "note_zh": "B 组"},
+                {"ref": e_noon, "note_zh": "9°C"},
+            ]
+        elif mode == "nonnumeric_clause_causal":
+            ans = (
+                f"日照处更热，证明日照导致了这次温差 [{e_noon}]。"
+                f"上午温差为 8°C [{e_morning}]。"
+                f"午间温差为 9°C [{e_noon}]。"
+            )
+            cites = [
+                {"ref": e_noon, "note_zh": "9°C"},
+                {"ref": e_morning, "note_zh": "8°C"},
+            ]
+        elif mode == "wrong_subject":
+            ans = (
+                f"午间温差为 8°C [{e_morning}]。"
+                f"上午温差为 9°C [{e_noon}]。"
+                f"单日两个配对不足以论证因果效应 [{e_causal}]。"
+            )
+            cites = [
+                {"ref": e_morning, "note_zh": "上午 8°C"},
+                {"ref": e_noon, "note_zh": "午间 9°C"},
+                {"ref": e_causal, "note_zh": "不足以论证因果效应"},
+            ]
+        elif mode == "source_causal_inversion":
+            ans = (
+                f"日照处更热，足以论证因果效应 [{e_noon}][{e_causal}]。"
+                f"上午温差为 8°C [{e_morning}]。"
+                f"午间温差为 9°C [{e_noon}]。"
+            )
+            cites = [
+                {"ref": e_noon, "note_zh": "午间更热"},
+                {"ref": e_causal, "note_zh": "因果限制"},
+                {"ref": e_morning, "note_zh": "上午 8°C"},
+            ]
+        elif mode == "single_sentence_multi_fact_swapped":
+            ans = (
+                f"午间十二点树荫处 35°C 与日照铺装处 26°C 之间的温差为 9°C [{e_noon}]。"
+                f"上午温差为 8°C [{e_morning}]。"
+            )
+            cites = [
+                {"ref": e_noon, "note_zh": "午间 9°C"},
+                {"ref": e_morning, "note_zh": "上午 8°C"},
+            ]
         elif mode == "wrong_unit_meter":
             ans = f"上午温差为 8 米 [{e_morning}]。午间温差为 9°C [{e_noon}]。"
             cites = [
@@ -1456,8 +1528,13 @@ def test_r3_p1_01_and_p1_02_grounding_precision_and_recall(
     provider.import_stream("温度记录-复测备忘.txt", io.BytesIO(doc_noon), len(doc_noon))
     question = "上午和午间的温差分别是多少？能直接推断因果关系吗？"
 
-    # Recall: both valid layouts MUST preserve 8°C, 9°C, and causal caveat
-    for layout_mode in ("per_clause", "per_sentence"):
+    # Recall: valid layouts (including unpunctuated single-sentence multi-fact & live-Ollama paraphrases) MUST preserve 8°C, 9°C, and causal caveat
+    for layout_mode in (
+        "per_clause",
+        "per_sentence",
+        "single_sentence_multi_fact_valid",
+        "ollama_paraphrase_recall",
+    ):
         current_case["mode"] = layout_mode
         res = hub.ask_research_question({"question": question})
         sess = res["session"]
@@ -1466,7 +1543,21 @@ def test_r3_p1_01_and_p1_02_grounding_precision_and_recall(
         assert "9°C" in sess["answer_zh"]
         assert "因果效应" in sess["answer_zh"]
 
-    # Precision: unsupported piggyback assertions & wrong units MUST be pruned
+    # Swapped morning/noon subject attribution MUST be completely pruned without writing swapped facts
+    current_case["mode"] = "wrong_subject"
+    swapped_res = hub.ask_research_question({"question": question})["session"]
+    assert "8°C" not in swapped_res["answer_zh"]
+    assert "9°C" not in swapped_res["answer_zh"]
+    assert "因果效应" in swapped_res["answer_zh"]
+
+    # Swapped inner temperatures (树荫 35°C / 日照 26°C) in multi-fact sentence MUST be pruned while 8°C survives
+    current_case["mode"] = "single_sentence_multi_fact_swapped"
+    swapped_mf_res = hub.ask_research_question({"question": question})["session"]
+    assert "35°C" not in swapped_mf_res["answer_zh"]
+    assert "26°C" not in swapped_mf_res["answer_zh"]
+    assert "8°C" in swapped_mf_res["answer_zh"]
+
+    # Precision: unsupported piggyback assertions, causal inversions & wrong units MUST be pruned
     for bad_mode, forbidden_terms in (
         ("ye_zhengshi_medical", ("药物", "死亡率")),
         ("no_connector_medical", ("药物", "死亡率")),
@@ -1475,6 +1566,9 @@ def test_r3_p1_01_and_p1_02_grounding_precision_and_recall(
         ("carbon_short_non_numeric_causal", ("药物", "死亡率")),
         ("carbon_long_prefix_causal", ("药物", "死亡率")),
         ("carbon_long_prefix_cure", ("新药", "治愈")),
+        ("source_causal_inversion", ("足以论证因果效应",)),
+        ("swapped_group_attribution", ("B 组", "8°C")),
+        ("nonnumeric_clause_causal", ("导致了这次温差",)),
         ("wrong_unit_meter", ("8 米",)),
         ("wrong_unit_fahrenheit", ("8°F",)),
     ):
@@ -1605,25 +1699,110 @@ def test_r3_p1_03b_scoped_obsidian_bundle_filters_research_qa_sessions(
         }
     )
 
-    def _qa_entries(scope: str) -> tuple[list[str], dict[str, object]]:
+    def _qa_entries(scope: str) -> tuple[list[str], dict[str, object], bytes]:
         _, zbytes, counts, _ = hub.build_obsidian_vault_zip(scope=scope)
         with zipfile.ZipFile(io.BytesIO(zbytes), "r") as zf:
             qas = [n for n in zf.namelist() if n.startswith("04-跨视频深度问答/")]
-        return qas, counts
+        return qas, counts, zbytes
 
-    all_qas, all_counts = _qa_entries("all")
-    assert len(all_qas) == 3
-    assert all_counts["research_sessions"] == 3
+    # Seed pre-existing DB sessions with incomplete IDs / count mismatch referencing private.md (Round 4 P1-03b)
+    wconn = hub._connect_write()
+    try:
+        incomplete_md = (
+            "---\ntitle: \"R4_INCOMPLETE_MIXED\"\n---\n"
+            "> **核验覆盖材料（2 份）**：[[must.md]] (`文档`) · [[private.md]] (`文档`)\n\n"
+            "上午 24°C [E1]。内部 PRIVATE_17C [E2]。\n"
+            "- **[E1]** [[must.md]] `P1`：MUST_24C\n"
+            "- **[E2]** [[private.md]] `P1`：PRIVATE_17C\n"
+        )
+        wconn.execute(
+            """
+            INSERT INTO research_qa_sessions (
+                session_id, question, answer_zh, key_takeaways_json,
+                action_items_json, citations_json, video_count,
+                provider, model, obsidian_markdown, created_at, scope_json
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                "qa-r4-incomplete-must-other",
+                "R4_INCOMPLETE_MUST_OTHER 读数",
+                "上午 24°C [E1]。内部 PRIVATE_17C [E2]。",
+                "[]",
+                "[]",
+                json.dumps(
+                    [
+                        {"video_id": must_imp.content_id, "video_title": "must.md"},
+                        {"video_id": None, "video_title": "private.md"},
+                    ]
+                ),
+                2,
+                "ollama",
+                "qwen3.5:9b",
+                incomplete_md,
+                format_utc_datetime(NOW + timedelta(seconds=10)),
+                json.dumps(
+                    {
+                        "covered_sources": [
+                            {"video_id": must_imp.content_id, "title": "must.md"},
+                            {"title": "private.md"},
+                        ],
+                        "covered_source_count": 2,
+                    }
+                ),
+            ),
+        )
+        wconn.execute(
+            """
+            INSERT INTO research_qa_sessions (
+                session_id, question, answer_zh, key_takeaways_json,
+                action_items_json, citations_json, video_count,
+                provider, model, obsidian_markdown, created_at, scope_json
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                "qa-r4-star-count-mismatch",
+                "R4_COUNT_MISMATCH_STAR_OTHER 读数",
+                "收藏 26°C [E1]。",
+                "[]",
+                "[]",
+                json.dumps([{"video_id": star_imp.content_id, "video_title": "star.md"}]),
+                2,
+                "ollama",
+                "qwen3.5:9b",
+                "- **[E1]** [[star.md]] `P1`：PRIVATE_17C\n",
+                format_utc_datetime(NOW + timedelta(seconds=11)),
+                json.dumps(
+                    {
+                        "covered_sources": [{"video_id": star_imp.content_id, "title": "star.md"}],
+                        "covered_source_count": 2,
+                    }
+                ),
+            ),
+        )
+        wconn.commit()
+    finally:
+        wconn.close()
 
-    must_qas, must_counts = _qa_entries("must_watch")
+    all_qas, all_counts, _ = _qa_entries("all")
+    assert len(all_qas) == 5
+    assert all_counts["research_sessions"] == 5
+
+    must_qas, must_counts, must_zip = _qa_entries("must_watch")
     assert len(must_qas) == 1
     assert "R3_MUST_ONLY" in must_qas[0]
-    assert not any("R3_CROSS_MIXED" in q or "R3_OUTSIDE_ONLY" in q for q in must_qas)
+    assert not any(
+        "R3_CROSS_MIXED" in q
+        or "R3_OUTSIDE_ONLY" in q
+        or "R4_INCOMPLETE_MUST_OTHER" in q
+        for q in must_qas
+    )
     assert must_counts["research_sessions"] == 1
+    assert b"PRIVATE_17C" not in must_zip
 
-    star_qas, star_counts = _qa_entries("starred")
+    star_qas, star_counts, star_zip = _qa_entries("starred")
     assert star_qas == []
     assert star_counts["research_sessions"] == 0
+    assert b"PRIVATE_17C" not in star_zip
 
 
 def test_r3_p1_05_cancel_commit_mutual_exclusion_research_and_visual(
@@ -1791,8 +1970,17 @@ def test_r3_p1_05_cancel_commit_mutual_exclusion_research_and_visual(
         assert isinstance(vis_exc, ApiError) and vis_exc.code == "REQUEST_CANCELLED"
         assert hub.get_video_visual_analysis(imp.content_id) is None
 
-    # 3. Late cancel AFTER committed MUST NOT claim cancelled=True
+    # 3. Late cancel DURING COMMITTING MUST report commit_in_progress=True & already_committed=False;
+    #    late cancel AFTER committed MUST report already_committed=True & commit_in_progress=False
     monkeypatch.undo()
+    hub._enter_commit_or_raise_cancelled("qa-r4-in-progress", threading.Event(), "cancelled")
+    in_prog_cancel = hub.cancel_client_request("qa-r4-in-progress")
+    assert in_prog_cancel["cancelled"] is False
+    assert in_prog_cancel["already_committed"] is False
+    assert in_prog_cancel["commit_in_progress"] is True
+    hub._finish_commit("qa-r4-in-progress", succeeded=False)
+    hub._end_cancellable_request("qa-r4-in-progress")
+
     committed_out = hub.ask_research_question(
         {
             "question": "R3_COMMITTED_OK 上午温差是多少？",
@@ -1803,6 +1991,7 @@ def test_r3_p1_05_cancel_commit_mutual_exclusion_research_and_visual(
     late_cancel = hub.cancel_client_request("qa-r3-committed")
     assert late_cancel["cancelled"] is False
     assert late_cancel.get("already_committed") is True
+    assert late_cancel.get("commit_in_progress") is False
 
 
 def test_r3_p1_04_whisper_weight_structural_integrity(tmp_path: Path) -> None:
@@ -1860,6 +2049,44 @@ def test_r3_p1_04_whisper_weight_structural_integrity(tmp_path: Path) -> None:
         struct.pack("<Q", len(meta_hdr)) + meta_hdr
     )
     assert _validate_whisper_model_dir(meta_only_st) is False
+
+    # 5. Safetensors buffer partition checks (Round 4 P1-04):
+    #    Valid contiguous 2-tensor buffer passes, gap or overlap MUST be rejected
+    ok_2t = _dir("ok_2t")
+    hdr_2t = json.dumps(
+        {
+            "a": {"dtype": "F32", "shape": [2], "data_offsets": [0, 8]},
+            "b": {"dtype": "F32", "shape": [2], "data_offsets": [8, 16]},
+        }
+    ).encode("utf-8")
+    (ok_2t / "model.safetensors").write_bytes(
+        struct.pack("<Q", len(hdr_2t)) + hdr_2t + (b"\x01" * 16)
+    )
+    assert _validate_whisper_model_dir(ok_2t) is True
+
+    gap_st = _dir("gap_st")
+    hdr_gap = json.dumps(
+        {
+            "a": {"dtype": "F32", "shape": [2], "data_offsets": [0, 8]},
+            "b": {"dtype": "F32", "shape": [2], "data_offsets": [12, 20]},
+        }
+    ).encode("utf-8")
+    (gap_st / "model.safetensors").write_bytes(
+        struct.pack("<Q", len(hdr_gap)) + hdr_gap + (b"\x01" * 20)
+    )
+    assert _validate_whisper_model_dir(gap_st) is False
+
+    overlap_st = _dir("overlap_st")
+    hdr_overlap = json.dumps(
+        {
+            "a": {"dtype": "F32", "shape": [3], "data_offsets": [0, 12]},
+            "b": {"dtype": "F32", "shape": [2], "data_offsets": [8, 16]},
+        }
+    ).encode("utf-8")
+    (overlap_st / "model.safetensors").write_bytes(
+        struct.pack("<Q", len(hdr_overlap)) + hdr_overlap + (b"\x01" * 16)
+    )
+    assert _validate_whisper_model_dir(overlap_st) is False
 
 
 def test_r3_p1_07_and_p2_04_pinned_https_download_no_proxy_and_single_budgeted_path(
@@ -1949,3 +2176,68 @@ def test_r3_p1_07_and_p2_04_pinned_https_download_no_proxy_and_single_budgeted_p
             "mlx-community/whisper-small-mlx", "small-mlx", "cn_mirror", lambda _p: None
         )
     assert stdlib_called
+
+    # 3. Cross-mirror cumulative byte budget MUST NOT reset when falling back to mirror 2 (Round 4 P2-04)
+    import io as _io
+    import json as _json
+
+    monkeypatch.undo()
+    monkeypatch.setattr(hub_mod, "MAX_WHISPER_TOTAL_BYTES", 242)
+    meta_bytes = _json.dumps(
+        {
+            "siblings": [
+                {"rfilename": "config.json"},
+                {"rfilename": "weights.npz"},
+            ]
+        }
+    ).encode("utf-8")
+    cfg_bytes = b'{"model_type":"whisper"}'
+    assert len(cfg_bytes) == 24
+    # Mirror 1 sends 24 (config) + 217 (truncated bad npz) = 241 bytes total -> fails validation
+    # Mirror 2 sends Content-Length 24 (or 1st chunk) -> crosses cumulative 242 cap and MUST abort!
+    total_streamed = {"bytes": 0}
+    opened_urls: list[str] = []
+
+    class _FakeResp:
+        def __init__(self, url: str, data: bytes) -> None:
+            self._url = url
+            self._buf = _io.BytesIO(data)
+            self.headers: dict[str, str] = {}
+
+        def geturl(self) -> str:
+            return self._url
+
+        def read(self, n: int = -1) -> bytes:
+            chunk = self._buf.read(n)
+            if "/resolve/" in self._url:
+                total_streamed["bytes"] += len(chunk)
+            return chunk
+
+        def __enter__(self) -> _FakeResp:
+            return self
+
+        def __exit__(self, *_a: object) -> None:
+            return None
+
+    class _FakeOpener:
+        def open(self, req: urllib.request.Request, timeout: float = 30.0) -> _FakeResp:
+            del timeout
+            url = req.full_url
+            opened_urls.append(url)
+            if "/api/models/" in url:
+                return _FakeResp(url, meta_bytes)
+            if url.endswith("/config.json"):
+                return _FakeResp(url, cfg_bytes)
+            if url.startswith("https://hf-mirror.com"):
+                return _FakeResp(url, b"BAD_NPZ_" + (b"x" * (217 - 8)))
+            return _FakeResp(url, b"x" * 220)
+
+    monkeypatch.setattr(hub, "_build_whisper_https_opener", lambda: _FakeOpener())
+    with pytest.raises(RuntimeError):
+        hub._default_whisper_download(
+            "mlx-community/whisper-small-mlx", "small-mlx", "cn_mirror", lambda _p: None
+        )
+    assert total_streamed["bytes"] <= 242 + len(cfg_bytes)
+    assert any("hf-mirror.com" in u for u in opened_urls)
+    assert not any("huggingface.co/resolve/" in u and u.endswith("/weights.npz") for u in opened_urls)
+    assert not list((hub._project_root / ".local-transcription" / "models").glob(".staging-*"))
