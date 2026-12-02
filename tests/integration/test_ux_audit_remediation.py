@@ -1307,6 +1307,7 @@ def test_r3_p1_01_and_p1_02_grounding_precision_and_recall(
         e_morning = "E1"
         e_noon = "E2"
         e_causal = "E3"
+        e_demo = "E3"
         for m in re.finditer(r"\[(E\d+)\]([^\n]*(?:\n(?!\[E\d+\]).*)*)", user_prompt):
             lbl, body = m.group(1), m.group(2)
             if "相差 8°C" in body:
@@ -1315,6 +1316,8 @@ def test_r3_p1_01_and_p1_02_grounding_precision_and_recall(
                 e_noon = lbl
             if "不足以论证因果效应" in body:
                 e_causal = lbl
+            if "不代表城市总体" in body:
+                e_demo = lbl
 
         mode = current_case["mode"]
         if mode == "per_clause":
@@ -1732,6 +1735,73 @@ def test_r3_p1_01_and_p1_02_grounding_precision_and_recall(
                 {"ref": e_noon, "note_zh": "午间 9°C"},
                 {"ref": e_causal, "note_zh": "不足以论证因果效应"},
             ]
+        elif mode == "causal_paraphrase_liangci":
+            ans = (
+                f"上午温差为 8°C [{e_morning}]。"
+                f"午间温差为 9°C [{e_noon}]。"
+                f"这两次测量仅作为研究工作流的小样本演练及演示数据，不足以论证因果效应 [{e_demo}][{e_causal}]。"
+            )
+            cites = [
+                {"ref": e_morning, "note_zh": "上午 8°C"},
+                {"ref": e_noon, "note_zh": "午间 9°C"},
+                {"ref": e_demo, "note_zh": "演示数据"},
+                {"ref": e_causal, "note_zh": "不足以论证因果效应"},
+            ]
+        elif mode == "surface_temp_erfei_e3_e1":
+            ans = (
+                f"上午温差为 8°C [{e_morning}]。"
+                f"午间温差为 9°C [{e_noon}]。"
+                f"测得的是表面温度而非空气温度或人体热应激指标 [{e_demo}][{e_morning}]。"
+                f"单日两个配对不足以论证因果效应 [{e_causal}]。"
+            )
+            cites = [
+                {"ref": e_morning, "note_zh": "表面温度测温"},
+                {"ref": e_noon, "note_zh": "午间 9°C"},
+                {"ref": e_demo, "note_zh": "小样本演示"},
+                {"ref": e_causal, "note_zh": "不足以论证因果效应"},
+            ]
+        elif mode == "pair_explicit_nonnumeric":
+            ans = (
+                f"上午温差为 8°C [{e_morning}]。"
+                f"午间温差为 9°C [{e_noon}]。"
+                f"A 组上午十点在树荫处记录表面温度，B 组中午十二点在树荫处记录表面温度 [{e_morning}][{e_noon}]。"
+                f"单日两个配对不足以论证因果效应 [{e_causal}]。"
+            )
+            cites = [
+                {"ref": e_morning, "note_zh": "A 组上午十点树荫"},
+                {"ref": e_noon, "note_zh": "B 组中午十二点树荫"},
+                {"ref": e_causal, "note_zh": "不足以论证因果效应"},
+            ]
+        elif mode == "cross_period_nonnumeric_summary":
+            ans = (
+                f"上午温差为 8°C [{e_morning}]。"
+                f"午间温差为 9°C [{e_noon}]。"
+                f"上午与午间观测均存在显著温差，且午间温差略大 [{e_morning}][{e_noon}]。"
+                f"单日两个配对不足以论证因果效应 [{e_causal}]。"
+            )
+            cites = [
+                {"ref": e_morning, "note_zh": "上午观测"},
+                {"ref": e_noon, "note_zh": "午间观测"},
+                {"ref": e_causal, "note_zh": "不足以论证因果效应"},
+            ]
+        elif mode == "pair_explicit_nonnumeric_bad":
+            ans = f"B 组上午十点在树荫处记录表面温度，A 组中午十二点在树荫处记录表面温度 [{e_morning}][{e_noon}]。"
+            cites = [
+                {"ref": e_morning, "note_zh": "A 组上午十点"},
+                {"ref": e_noon, "note_zh": "B 组中午十二点"},
+            ]
+        elif mode == "wrong_single_group_time_b":
+            ans = f"B 组上午十点在树荫处记录表面温度 [{e_morning}][{e_noon}]。"
+            cites = [
+                {"ref": e_morning, "note_zh": "上午十点"},
+                {"ref": e_noon, "note_zh": "B 组"},
+            ]
+        elif mode == "cross_comma_wrong_group_time":
+            ans = f"B 组，上午十点在树荫处记录表面温度 [{e_morning}][{e_noon}]。"
+            cites = [
+                {"ref": e_morning, "note_zh": "上午十点"},
+                {"ref": e_noon, "note_zh": "B 组"},
+            ]
         elif mode == "wrong_unit_meter":
             ans = f"上午温差为 8 米 [{e_morning}]。午间温差为 9°C [{e_noon}]。"
             cites = [
@@ -1803,6 +1873,10 @@ def test_r3_p1_01_and_p1_02_grounding_precision_and_recall(
         "clock_morning_ascii_exact",
         "causal_paraphrase_cannot_prove",
         "causal_paraphrase_two_periods",
+        "causal_paraphrase_liangci",
+        "surface_temp_erfei_e3_e1",
+        "pair_explicit_nonnumeric",
+        "cross_period_nonnumeric_summary",
     ):
         current_case["mode"] = layout_mode
         res = hub.ask_research_question({"question": question})
@@ -1822,6 +1896,14 @@ def test_r3_p1_01_and_p1_02_grounding_precision_and_recall(
             assert "不能直接证明因果关系" in sess["answer_zh"]
         elif layout_mode == "causal_paraphrase_two_periods":
             assert "上午和午间两个时段的读数不足以论证因果效应" in sess["answer_zh"]
+        elif layout_mode == "causal_paraphrase_liangci":
+            assert "这两次测量仅作为研究工作流的小样本演练及演示数据" in sess["answer_zh"]
+        elif layout_mode == "surface_temp_erfei_e3_e1":
+            assert "表面温度而非空气温度或人体热应激指标" in sess["answer_zh"]
+        elif layout_mode == "pair_explicit_nonnumeric":
+            assert "A 组上午十点在树荫处记录表面温度，B 组中午十二点在树荫处记录表面温度" in sess["answer_zh"]
+        elif layout_mode == "cross_period_nonnumeric_summary":
+            assert "上午与午间观测均存在显著温差" in sess["answer_zh"]
         elif layout_mode != "parallel_shared_unit_valid":
             assert "8°C" in sess["answer_zh"]
         if layout_mode.startswith("parallel_"):
@@ -1875,14 +1957,20 @@ def test_r3_p1_01_and_p1_02_grounding_precision_and_recall(
         "clock_place_noon_one",
         "clock_place_morning_nine",
         "clock_nonnumeric_noon_one",
+        "pair_explicit_nonnumeric_bad",
+        "wrong_single_group_time_b",
     ):
         current_case["mode"] = fail_closed_mode
         fc_res = hub.ask_research_question({"question": question})["session"]
         assert fc_res["refused"] is True, f"{fail_closed_mode} should refuse: {fc_res}"
         assert fc_res["fact_verification_state"] == "CITATION_FACT_CONFLICT"
         assert fc_res["citations"] == []
-        for leaked in ("8°C", "9°C", "24°C", "32°C", "26°C", "35°C", "8、", "9 米", "日照处更热", "表面温差"):
+        for leaked in ("8°C", "9°C", "24°C", "32°C", "26°C", "35°C", "8、", "9 米", "日照处更热", "表面温差", "在树荫处记录表面温度"):
             assert leaked not in fc_res["answer_zh"], f"{fail_closed_mode} leaked {leaked}: {fc_res}"
+
+    current_case["mode"] = "cross_comma_wrong_group_time"
+    cross_comma_res = hub.ask_research_question({"question": question})["session"]
+    assert "B 组" not in cross_comma_res["answer_zh"]
 
     # Swapped inner temperatures (`树荫 35°C / 日照 26°C`) MUST be pruned while 8°C survives
     for inner_swap_mode in ("single_sentence_multi_fact_swapped", "paired_reversed"):
@@ -2273,6 +2361,257 @@ def test_r3_p1_03b_scoped_obsidian_bundle_filters_research_qa_sessions(
         star_moc_md = zf_star.read("02-专题演化MOC/测温研究.md").decode("utf-8")
         assert "video_count: 1" in star_moc_md
         assert "[[star.md]]" in star_moc_md
+
+
+def test_r8_weekly_brief_scoped_zip_lifecycle_isolation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Round 8 P1: scoped ZIPs must exclude historical weekly briefs whose >6th input
+    was later re-distilled or downgraded out of MUST_WATCH/starred scope, without
+    overblocking valid scoped weekly briefs generated before unrelated docs."""
+    import json
+
+    clock = {"now": NOW}
+
+    def _completer(
+        *, system_prompt: str, user_prompt: str, **_kw: object
+    ) -> tuple[dict[str, object], str, str]:
+        if "WEEKLY_BRIEF_SCHEMA" in system_prompt:
+            if "DOC7_DOWNGRADED_MARKER" in user_prompt:
+                detail = "第七站降级前观测到异常峰值。"
+            elif "DOC7_PRIV_MARKER" in user_prompt:
+                detail = "第七站测温观测显示地下管廊升温。"
+            else:
+                detail = "仅包含范围内核心观测结论。"
+            return (
+                {
+                    "title_zh": "《本周站区观测周报》",
+                    "executive_summary_zh": detail,
+                    "top_shifts_zh": [
+                        {
+                            "title_zh": "观测变化",
+                            "detail_zh": detail,
+                            "topic_name": "站区测温",
+                        }
+                    ],
+                    "product_opportunities_zh": ["站区温差对比"],
+                    "business_monetization_zh": ["周报订阅"],
+                },
+                "ollama",
+                "qwen3.5:9b",
+            )
+        is_priv_v2 = "PRIV_REDISTILL_V2" in user_prompt
+        is_priv = "DOC7_PRIV_MARKER" in user_prompt
+        is_down_v1 = "DOC7_DOWNGRADED_MARKER" in user_prompt
+        is_down_v2 = "DOC7_NOW_SKIMMING" in user_prompt
+        is_later = "LATER_UNRELATED" in user_prompt
+        if is_priv_v2 or is_priv:
+            headline = "第七站内部样本"
+            summary = "第七站复测更新。" if is_priv_v2 else "第七站测温观测显示地下管廊升温。"
+            score, tier = 6.0, "WORTH_SKIMMING"
+            quote = "DOC7_PRIV_MARKER"
+        elif is_down_v2:
+            headline = "第七站复审样本"
+            summary = "第七站复审已降级为略读。"
+            score, tier = 6.2, "WORTH_SKIMMING"
+            quote = "DOC7_NOW_SKIMMING"
+        elif is_down_v1:
+            headline = "第七站待降级样本"
+            summary = "第七站降级前观测到异常峰值。"
+            score, tier = 8.6, "MUST_WATCH"
+            quote = "DOC7_DOWNGRADED_MARKER"
+        elif is_later:
+            headline = "后续无关样本"
+            summary = "后续新增范围外材料。"
+            score, tier = 5.5, "WORTH_SKIMMING"
+            quote = "LATER_UNRELATED"
+        else:
+            headline = "核心观测站"
+            summary = "范围内高分站区观测。"
+            score, tier = 9.2, "MUST_WATCH"
+            quote = "IN_SCOPE_STATION"
+        return (
+            {
+                "headline_zh": headline,
+                "summary_zh": summary,
+                "score": score,
+                "score_reason_zh": "观测质量",
+                "recommendation_tier": tier,
+                "content_bucket": "DEEP_DIVE",
+                "topics_zh": ["站区测温"],
+                "topic_cluster_zh": "站区测温",
+                "core_points": [{"text_zh": summary, "section_index": 0, "evidence_quote": quote}],
+                "product_opportunities_zh": [],
+                "business_opportunities_zh": [],
+                "filtered_noise_zh": [],
+            },
+            "ollama",
+            "qwen3.5:9b",
+        )
+
+    def _run_scenario(case_name: str, case_fn: object) -> None:
+        sub_dir = tmp_path / case_name
+        sub_dir.mkdir(parents=True, exist_ok=True)
+        clock["now"] = NOW
+        env = _build_env(sub_dir, monkeypatch, completer=_StubCompleter(_completer))
+        hub = env["hub"]
+        hub._now = lambda: clock["now"]
+        provider = LocalContentProvider(env["repo"], env["data_root"], now=lambda: clock["now"])
+        case_fn(hub, provider, env["fast_app"])  # type: ignore[operator]
+
+    # Scenario A: 6 must_watch starred + 7th unstarred doc -> brief -> +1 day re-distill 7th
+    def _scenario_a(hub, provider, fast_app) -> None:
+        must_ids: list[str] = []
+        for idx in range(1, 7):
+            raw = f"站区{idx} IN_SCOPE_STATION 测温观测。".encode("utf-8")
+            imp = provider.import_stream(f"station-{idx}.md", io.BytesIO(raw), len(raw))
+            hub.distill_video(imp.content_id)
+            must_ids.append(imp.content_id)
+        priv_v1 = "内部站 DOC7_PRIV_MARKER 第七站测温观测显示地下管廊升温。".encode("utf-8")
+        priv_imp = provider.import_stream("private.md", io.BytesIO(priv_v1), len(priv_v1))
+        hub.distill_video(priv_imp.content_id)
+        status, _ = fast_app.handle(
+            "POST",
+            "/api/v1/workspace-ai/curation/batch",
+            json.dumps({"video_ids": must_ids, "starred": True}).encode("utf-8"),
+        )
+        assert status == 200
+        brief_res_a = hub.generate_weekly_brief()
+        pick_ids_a = [p["video_id"] for p in brief_res_a["weekly_brief"]["must_watch_picks"]]
+        assert len(pick_ids_a) == 6
+        assert priv_imp.content_id not in pick_ids_a
+        rconn_a = hub._connect_read()
+        try:
+            f_row_a = rconn_a.execute(
+                "SELECT funnel_stats_json FROM weekly_ai_briefs WHERE brief_id = ?",
+                (brief_res_a["weekly_brief"]["brief_id"],),
+            ).fetchone()
+        finally:
+            rconn_a.close()
+        assert priv_imp.content_id in json.loads(str(f_row_a["funnel_stats_json"]))["source_video_ids"]
+
+        # Re-distill 7th doc 1 day later so updated_at > brief.created_at
+        clock["now"] = NOW + timedelta(days=1)
+        hub.distill_video(priv_imp.content_id)
+
+        _, all_bytes, _, _ = hub.build_obsidian_vault_zip(scope="all")
+        with zipfile.ZipFile(io.BytesIO(all_bytes), "r") as zf_all:
+            assert any(n.startswith("01-AI情报周报/") for n in zf_all.namelist())
+
+        for scoped in ("starred", "must_watch"):
+            _, zbytes, counts, _ = hub.build_obsidian_vault_zip(scope=scoped)
+            assert counts["weekly_briefs"] == 0
+            with zipfile.ZipFile(io.BytesIO(zbytes), "r") as zf:
+                assert not any(n.startswith("01-AI情报周报/") for n in zf.namelist())
+                for member in zf.namelist():
+                    body = zf.read(member).decode("utf-8", errors="replace")
+                    for leaked in ("地下管廊", "private.md", "第七站内部样本"):
+                        assert leaked not in body, f"{scoped} leaked {leaked} in {member}"
+
+    # Scenario B: 7 MUST_WATCH docs (6 starred + 7th unstarred) -> brief -> re-distill 7th as WORTH_SKIMMING
+    def _scenario_b(hub, provider, fast_app) -> None:
+        must_ids: list[str] = []
+        for idx in range(1, 7):
+            raw = f"站区{idx} IN_SCOPE_STATION 测温观测。".encode("utf-8")
+            imp = provider.import_stream(f"mw-{idx}.md", io.BytesIO(raw), len(raw))
+            hub.distill_video(imp.content_id)
+            must_ids.append(imp.content_id)
+        raw7 = "站区7 IN_SCOPE_STATION DOC7_DOWNGRADED_MARKER 观测到异常峰值。".encode("utf-8")
+        imp7 = provider.import_stream("doc7_downgraded.md", io.BytesIO(raw7), len(raw7))
+        hub.distill_video(imp7.content_id)
+        status, _ = fast_app.handle(
+            "POST",
+            "/api/v1/workspace-ai/curation/batch",
+            json.dumps({"video_ids": must_ids, "starred": True}).encode("utf-8"),
+        )
+        assert status == 200
+        brief_res_b = hub.generate_weekly_brief()
+        pick_ids_b = [p["video_id"] for p in brief_res_b["weekly_brief"]["must_watch_picks"]]
+        assert len(pick_ids_b) == 6
+        assert imp7.content_id not in pick_ids_b
+        rconn_b = hub._connect_read()
+        try:
+            f_row_b = rconn_b.execute(
+                "SELECT funnel_stats_json FROM weekly_ai_briefs WHERE brief_id = ?",
+                (brief_res_b["weekly_brief"]["brief_id"],),
+            ).fetchone()
+        finally:
+            rconn_b.close()
+        assert imp7.content_id in json.loads(str(f_row_b["funnel_stats_json"]))["source_video_ids"]
+
+        # Re-distill 7th doc into WORTH_SKIMMING 1 day later
+        clock["now"] = NOW + timedelta(days=1)
+        hub.distill_video(imp7.content_id)
+        wconn = hub._connect_write()
+        try:
+            wconn.execute(
+                "UPDATE video_ai_briefs SET recommendation_tier = 'WORTH_SKIMMING', score = 6.2, updated_at = ? WHERE video_id = ?",
+                (format_utc_datetime(clock["now"]), imp7.content_id),
+            )
+            wconn.commit()
+        finally:
+            wconn.close()
+
+        _, mw_bytes, mw_counts, _ = hub.build_obsidian_vault_zip(scope="must_watch")
+        assert mw_counts["weekly_briefs"] == 0
+        with zipfile.ZipFile(io.BytesIO(mw_bytes), "r") as zf_mw:
+            assert not any(n.startswith("01-AI情报周报/") for n in zf_mw.namelist())
+            for member in zf_mw.namelist():
+                body = zf_mw.read(member).decode("utf-8", errors="replace")
+                for leaked in ("异常峰值", "doc7_downgraded"):
+                    assert leaked not in body, f"must_watch leaked {leaked} in {member}"
+
+    # Scenario C: Valid scoped weekly brief generated when only in-scope docs exist stays exported even after unrelated doc distilled later
+    def _scenario_c(hub, provider, fast_app) -> None:
+        in_ids: list[str] = []
+        for idx in range(1, 3):
+            raw = f"站区{idx} IN_SCOPE_STATION 测温观测。".encode("utf-8")
+            imp = provider.import_stream(f"valid-{idx}.md", io.BytesIO(raw), len(raw))
+            hub.distill_video(imp.content_id)
+            in_ids.append(imp.content_id)
+        status, _ = fast_app.handle(
+            "POST",
+            "/api/v1/workspace-ai/curation/batch",
+            json.dumps({"video_ids": in_ids, "starred": True}).encode("utf-8"),
+        )
+        assert status == 200
+        brief_res = hub.generate_weekly_brief()
+        brief_id = str(brief_res["weekly_brief"]["brief_id"])
+
+        clock["now"] = NOW + timedelta(days=1)
+        later_raw = "后续 LATER_UNRELATED 范围外材料。".encode("utf-8")
+        later_imp = provider.import_stream("later_out.md", io.BytesIO(later_raw), len(later_raw))
+        hub.distill_video(later_imp.content_id)
+
+        for scoped in ("must_watch", "starred"):
+            _, zbytes, counts, _ = hub.build_obsidian_vault_zip(scope=scoped)
+            assert counts["weekly_briefs"] == 1, f"{scoped} should retain valid brief {brief_id}"
+            with zipfile.ZipFile(io.BytesIO(zbytes), "r") as zf:
+                w_files = [n for n in zf.namelist() if n.startswith("01-AI情报周报/")]
+                assert len(w_files) == 1
+                assert "later_out" not in zf.read(w_files[0]).decode("utf-8")
+
+        # Legacy row without source_video_ids + 6 picks must fail closed
+        wconn = hub._connect_write()
+        try:
+            raw_picks = json.dumps([{"video_id": vid} for vid in (in_ids * 3)])
+            raw_funnel = json.dumps({"must_watch_count": 7, "worth_skimming_count": 0, "window": {"in_window_count": 7}})
+            wconn.execute(
+                "UPDATE weekly_ai_briefs SET must_watch_picks_json = ?, funnel_stats_json = ? WHERE brief_id = ?",
+                (raw_picks, raw_funnel, brief_id),
+            )
+            wconn.commit()
+        finally:
+            wconn.close()
+        _, zbytes_legacy, counts_legacy, _ = hub.build_obsidian_vault_zip(scope="starred")
+        assert counts_legacy["weekly_briefs"] == 0
+        with zipfile.ZipFile(io.BytesIO(zbytes_legacy), "r") as zf_leg:
+            assert not any(n.startswith("01-AI情报周报/") for n in zf_leg.namelist())
+
+    _run_scenario("scenario_a", _scenario_a)
+    _run_scenario("scenario_b", _scenario_b)
+    _run_scenario("scenario_c", _scenario_c)
 
 
 def test_r3_p1_05_cancel_commit_mutual_exclusion_research_and_visual(

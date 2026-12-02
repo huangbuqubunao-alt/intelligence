@@ -46,6 +46,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal, InvalidOperation
+from functools import lru_cache
 from http import HTTPStatus
 from pathlib import Path, PureWindowsPath
 from types import SimpleNamespace
@@ -1240,7 +1241,7 @@ _TREND_DOWN_RE = re.compile(
     re.IGNORECASE,
 )
 _NEG_ZH_RE = re.compile(
-    r"(?:不足以|不构成|不代表|不意味|不存在|不成立|不满足|不符合|未曾|并未|并没有|尚未|还没有|没有|不曾|不能|无法|不可|不支持|不具备|并不|不是|并非|禁止|拒绝|不足|难以|无从|无力|缺乏|未能|未)"
+    r"(?:不足以|不构成|不代表|不意味|不存在|不成立|不满足|不符合|未曾|并未|并没有|尚未|还没有|没有|不曾|不能|无法|不可|不支持|不具备|并不|不是|并非|而非|禁止|拒绝|不足|难以|无从|无力|缺乏|未能|未)"
 )
 _NEG_EN_RE = re.compile(
     r"\b(?:not|never|no|none|cannot|can't|won't|didn't|doesn't|isn't|aren't|wasn't|weren't|without|unable|unsupported|disabled|prohibited|refused|insufficient|inadequate|lack(?:s|ing)?)\b|\bfails?\s+to\b|\bno\s+evidence\b",
@@ -1499,7 +1500,10 @@ def _strip_post_citation_tags(text: str) -> str:
     return re.sub(r"(\[E\d+(?:\s*,\s*E?\d+)*\])\s*#\d+[.。!?]*$", r"\1", text)
 
 
-def _extract_typed_facts(text: str, *, is_claim: bool = False) -> list[_TypedFact]:
+@lru_cache(maxsize=4096)
+def _extract_typed_facts_cached(
+    text: str, is_claim: bool = False
+) -> tuple[_TypedFact, ...]:
     cleaned = unicodedata.normalize("NFKC", str(text or ""))
     if is_claim:
         cleaned = _strip_post_citation_tags(cleaned)
@@ -1639,7 +1643,11 @@ def _extract_typed_facts(text: str, *, is_claim: bool = False) -> list[_TypedFac
         if val is not None and unit_cls:
             _add("count", unit_cls, _fmt_decimal(val), m.group(0))
 
-    return facts
+    return tuple(facts)
+
+
+def _extract_typed_facts(text: str, *, is_claim: bool = False) -> list[_TypedFact]:
+    return list(_extract_typed_facts_cached(text, is_claim))
 
 
 _GENERIC_COUNTABLE_UNIT_CLASSES: frozenset[str] = frozenset(
@@ -1652,6 +1660,13 @@ def _fact_matches_in_sentence(
 ) -> bool:
     for ef in ev_facts:
         if claim_fact.kind == ef.kind and claim_fact.unit == ef.unit and claim_fact.value == ef.value:
+            return True
+        if (
+            claim_fact.kind == "count"
+            and ef.kind == "count"
+            and claim_fact.value == ef.value
+            and {claim_fact.unit, ef.unit} == {"item", "event"}
+        ):
             return True
         if (
             claim_fact.kind == "count"
@@ -1681,6 +1696,7 @@ def _extract_trend_direction(text: str) -> str | None:
     return None
 
 
+@lru_cache(maxsize=4096)
 def _normalize_anchor_text(text: str) -> str:
     norm = unicodedata.normalize("NFKC", str(text or "")).lower()
     norm = _E_REF_BRACKET_GROUP_RE.sub(" ", norm)
@@ -1800,7 +1816,8 @@ _STRICT_SPECIFIC_CONCEPTS: frozenset[str] = frozenset(
 )
 
 
-def _extract_concept_tags(text: str) -> set[str]:
+@lru_cache(maxsize=4096)
+def _extract_concept_tags_cached(text: str) -> frozenset[str]:
     norm = _E_REF_TOKEN_RE.sub(
         " ", _E_REF_BRACKET_GROUP_RE.sub(" ", unicodedata.normalize("NFKC", str(text or "")))
     )
@@ -1808,7 +1825,11 @@ def _extract_concept_tags(text: str) -> set[str]:
     for tag, pattern in _COMPILED_CONCEPTS:
         if pattern.search(norm):
             tags.add(tag)
-    return tags
+    return frozenset(tags)
+
+
+def _extract_concept_tags(text: str) -> set[str]:
+    return set(_extract_concept_tags_cached(text))
 
 
 def _extract_named_entities(text: str) -> set[tuple[str, str]]:
@@ -1973,7 +1994,8 @@ def _extract_clock_times_with_spans(text: str) -> list[tuple[int, int, str]]:
     return hits
 
 
-def _extract_qualifier_facets(text: str) -> set[tuple[str, str]]:
+@lru_cache(maxsize=4096)
+def _extract_qualifier_facets_cached(text: str) -> frozenset[tuple[str, str]]:
     """Extract mutually-exclusive slot-qualifier facets (e.g. time_of_day, clock_time, group_label, shade/sun)."""
     cleaned = _E_REF_TOKEN_RE.sub(
         " ",
@@ -1991,7 +2013,12 @@ def _extract_qualifier_facets(text: str) -> set[tuple[str, str]]:
         letter = (m.group(1) or m.group(2) or "").strip().lower()
         if letter:
             facets.add(("group_label", letter))
-    return facets
+    return frozenset(facets)
+
+
+def _extract_qualifier_facets(text: str) -> set[tuple[str, str]]:
+    """Extract mutually-exclusive slot-qualifier facets (e.g. time_of_day, clock_time, group_label, shade/sun)."""
+    return set(_extract_qualifier_facets_cached(text))
 
 
 def _qualifier_facets_conflict(
@@ -2265,13 +2292,13 @@ def _decompose_parallel_respectively_clause(
     return True, paired_groups, prefix_non_fact + trailing_non_fact, promoted_bare_values
 
 
-def _extract_domain_terms(
+@lru_cache(maxsize=4096)
+def _extract_domain_terms_cached(
     text: str,
-    *,
     include_metric_nouns: bool = False,
     strip_meta: bool = False,
     strip_glue: bool = False,
-) -> set[str]:
+) -> frozenset[str]:
     norm = _normalize_anchor_text(text)
     if strip_meta:
         norm = _META_STUB_WORDS_ZH_RE.sub(" ", norm)
@@ -2291,10 +2318,25 @@ def _extract_domain_terms(
             bg = run[i : i + 2]
             if bg not in stops:
                 terms.add(bg)
-    return terms
+    return frozenset(terms)
 
 
-def _extract_subject_metric_anchors(text: str) -> set[str]:
+def _extract_domain_terms(
+    text: str,
+    *,
+    include_metric_nouns: bool = False,
+    strip_meta: bool = False,
+    strip_glue: bool = False,
+) -> set[str]:
+    return set(
+        _extract_domain_terms_cached(
+            text, include_metric_nouns, strip_meta, strip_glue
+        )
+    )
+
+
+@lru_cache(maxsize=4096)
+def _extract_subject_metric_anchors_cached(text: str) -> frozenset[str]:
     """Extract distinguishing subject/entity/metric words (e.g. 甲公司, 乙公司, 收入, 利润, 型号)."""
     norm = _normalize_anchor_text(text)
     norm = _DATE_YMD_RE.sub(" ", norm)
@@ -2322,7 +2364,12 @@ def _extract_subject_metric_anchors(text: str) -> set[str]:
             bg = run[i : i + 2]
             if bg not in anchor_stops:
                 anchors.add(bg)
-    return anchors
+    return frozenset(anchors)
+
+
+def _extract_subject_metric_anchors(text: str) -> set[str]:
+    """Extract distinguishing subject/entity/metric words (e.g. 甲公司, 乙公司, 收入, 利润, 型号)."""
+    return set(_extract_subject_metric_anchors_cached(text))
 
 
 def _polarity_content_terms(text: str) -> set[str]:
@@ -2848,7 +2895,32 @@ def _evaluate_clause_against_cited_evidence(
     Returns ``(ok, error_code, grade)`` where ``grade`` is one of
     ``EXACT_SUPPORTED``, ``HEURISTIC_ONLY``, or ``REJECTED``.
     """
-    excerpts = [str(e or "").strip() for e in cited_excerpts if str(e or "").strip()]
+    excerpts_tuple = tuple(
+        str(e or "").strip() for e in cited_excerpts if str(e or "").strip()
+    )
+    if not excerpts_tuple:
+        return False, "NO_VERIFIED_CITATIONS", "REJECTED"
+    session_tuple = (
+        tuple(str(e or "").strip() for e in session_excerpts if str(e or "").strip())
+        if session_excerpts
+        else ()
+    )
+    return _evaluate_clause_against_cited_evidence_cached(
+        str(clause or ""),
+        excerpts_tuple,
+        bool(check_domain_support),
+        session_tuple,
+    )
+
+
+@lru_cache(maxsize=2048)
+def _evaluate_clause_against_cited_evidence_cached(
+    clause: str,
+    cited_excerpts: tuple[str, ...],
+    check_domain_support: bool,
+    session_excerpts: tuple[str, ...],
+) -> tuple[bool, str | None, str]:
+    excerpts = list(cited_excerpts)
     if not excerpts:
         return False, "NO_VERIFIED_CITATIONS", "REJECTED"
 
@@ -3264,13 +3336,51 @@ def _evaluate_clause_against_cited_evidence(
         for f in non_num_facets
         if f[0] in {"group_label", "exp_role", "clock_time", "time_of_day"}
     }
-    if non_num_conflict_facets and excerpts and all(
-        _qualifier_facets_conflict(
-            non_num_conflict_facets, exc, allow_multi_period_summary=True
-        )
-        for exc in excerpts
-    ):
-        return False, "CITATION_FACT_CONFLICT", "REJECTED"
+    if non_num_conflict_facets and excerpts:
+        part_conflict_facets = [
+            {
+                f
+                for f in _extract_qualifier_facets(part)
+                if f[0] in {"group_label", "exp_role", "clock_time", "time_of_day"}
+            }
+            for part in sub_polarity_parts
+        ]
+        non_empty_part_facets = [pf for pf in part_conflict_facets if pf]
+        if len(non_empty_part_facets) >= 2 and all(
+            len(pf) >= 2 for pf in non_empty_part_facets
+        ):
+            if any(
+                all(
+                    _qualifier_facets_conflict(
+                        pf, exc, allow_multi_period_summary=True
+                    )
+                    for exc in excerpts
+                )
+                for pf in non_empty_part_facets
+            ):
+                return False, "CITATION_FACT_CONFLICT", "REJECTED"
+        elif (
+            {k for k, _ in non_num_conflict_facets} == {"time_of_day"}
+            and len(non_num_conflict_facets) >= 2
+            and len(excerpts) >= 2
+        ):
+            if any(
+                all(
+                    _qualifier_facets_conflict(
+                        {single_facet}, exc, allow_multi_period_summary=True
+                    )
+                    for exc in excerpts
+                )
+                for single_facet in non_num_conflict_facets
+            ):
+                return False, "CITATION_FACT_CONFLICT", "REJECTED"
+        elif all(
+            _qualifier_facets_conflict(
+                non_num_conflict_facets, exc, allow_multi_period_summary=True
+            )
+            for exc in excerpts
+        ):
+            return False, "CITATION_FACT_CONFLICT", "REJECTED"
 
     if not check_domain_support:
         return True, None, "HEURISTIC_ONLY"
@@ -3414,6 +3524,7 @@ def _is_substantive_note_claim(text: str) -> bool:
     return bool(en_words)
 
 
+@lru_cache(maxsize=4096)
 def _sanitize_citation_note_with_grade(note_zh: str, excerpt: str) -> tuple[str, bool, str]:
     """Verify citation note_zh and return ``(safe_note, was_pruned, grade)``."""
     clean_note = str(note_zh or "").strip()
@@ -10921,6 +11032,7 @@ class WorkspaceIntelligenceHub:
             "key_takeaways_zh 中的每一条、action_items_zh 中的每一条都必须附带对应的 [E1]..[En] 引用标记；"
             "没有有效引用支撑的句子或条目禁止输出。"
             "如果用户问题询问具体数值、差值、指标、时间或跨来源对比结果，必须优先在 answer_zh 开头直接给出原文精确数据与对应 [E#] 引用，再补充方法或边界说明；禁止只谈局限性而遗漏核心数值答案。"
+            "若问题包含多个子问（例如数值、时间及边界或因果局限性），answer_zh 正文必须逐一完整作答，不得把其中任何一项（尤其是因果推断或测量局限性结论）只留在 key_takeaways_zh 中。"
             "如果候选证据不足以直接回答问题，或只是字面无关/缺乏核心依据，必须把 answerable 设为布尔值 false 并保持 citations 为空数组，严禁硬凑或编造。"
             "严禁编造候选列表之外的编号或时间戳。\n"
             "输出 JSON 契约：\n"
@@ -13537,9 +13649,15 @@ class WorkspaceIntelligenceHub:
                 continue
             clean_md_lines.append(line)
         obsidian_md = "\n".join(clean_md_lines).rstrip() + "\n"
+        source_video_ids = [
+            str(item.get("video_id") or "").strip()
+            for item in top_items
+            if str(item.get("video_id") or "").strip()
+        ]
         stored_funnel_payload: dict[str, object] = {
             **funnel_stats,
             "window": window_meta,
+            "source_video_ids": source_video_ids,
         }
 
         with self._db_lock:
@@ -15214,10 +15332,14 @@ class WorkspaceIntelligenceHub:
                             raw_picks = []
                         if not isinstance(raw_picks, list) or not raw_picks:
                             continue
-                        if not all(
-                            isinstance(p, Mapping)
-                            and str(p.get("video_id") or "").strip() in allowed_video_ids
+                        pick_video_ids = {
+                            str(p.get("video_id") or "").strip()
                             for p in raw_picks
+                            if isinstance(p, Mapping) and str(p.get("video_id") or "").strip()
+                        }
+                        if (
+                            len(pick_video_ids) != len(raw_picks)
+                            or not pick_video_ids.issubset(allowed_video_ids)
                         ):
                             continue
                         if clean_scope == "must_watch":
@@ -15228,16 +15350,71 @@ class WorkspaceIntelligenceHub:
                                 and int(raw_skimming) > 0
                             ):
                                 continue
-                        if any(
-                            not b.get("is_short_noise")
-                            and (
-                                not str(b.get("updated_at") or "").strip()
-                                or str(b.get("updated_at") or "").strip() <= w_created_at
+                        raw_source_vids = (
+                            w_raw_funnel.get("source_video_ids")
+                            if isinstance(w_raw_funnel, Mapping)
+                            else None
+                        )
+                        if isinstance(raw_source_vids, list):
+                            source_vids = {
+                                str(vid or "").strip()
+                                for vid in raw_source_vids
+                                if str(vid or "").strip()
+                            }
+                            if (
+                                len(source_vids) != len(raw_source_vids)
+                                or not pick_video_ids.issubset(source_vids)
+                                or not source_vids.issubset(allowed_video_ids)
+                            ):
+                                continue
+                        else:
+                            # Legacy weekly brief rows without immutable source_video_ids provenance:
+                            # fail closed whenever truncation/reclassification could hide out-of-scope docs.
+                            if len(raw_picks) >= 6:
+                                continue
+                            raw_window = (
+                                w_raw_funnel.get("window")
+                                if isinstance(w_raw_funnel, Mapping)
+                                else None
                             )
-                            and str(b.get("video_id") or "").strip() not in allowed_video_ids
-                            for b in briefs_map.values()
-                        ):
-                            continue
+                            raw_in_window = (
+                                raw_window.get("in_window_count")
+                                if isinstance(raw_window, Mapping)
+                                else None
+                            )
+                            in_window_count = (
+                                int(raw_in_window)
+                                if isinstance(raw_in_window, (int, float))
+                                and not isinstance(raw_in_window, bool)
+                                else 0
+                            )
+                            raw_mw = w_funnel.get("must_watch_count")
+                            raw_ws = w_funnel.get("worth_skimming_count")
+                            funnel_non_short_count = (
+                                (
+                                    int(raw_mw)
+                                    if isinstance(raw_mw, (int, float))
+                                    and not isinstance(raw_mw, bool)
+                                    else 0
+                                )
+                                + (
+                                    int(raw_ws)
+                                    if isinstance(raw_ws, (int, float))
+                                    and not isinstance(raw_ws, bool)
+                                    else 0
+                                )
+                            )
+                            if (
+                                in_window_count > len(raw_picks)
+                                or funnel_non_short_count > len(raw_picks)
+                            ):
+                                continue
+                            if any(
+                                not b.get("is_short_noise")
+                                and str(b.get("video_id") or "").strip() not in allowed_video_ids
+                                for b in briefs_map.values()
+                            ):
+                                continue
                         has_disallowed_link = False
                         for md_probe in (raw_md, synced_w_md):
                             for raw_target in re.findall(r"\[\[([^\]]+)\]\]", md_probe):
