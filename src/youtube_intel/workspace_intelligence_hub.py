@@ -948,6 +948,39 @@ def _is_substantive_cited_subclause(fragment: str) -> bool:
     return len(cjk_chars) >= 1 or len(digits) >= 1 or len(ascii_letters) >= 2
 
 
+def _is_orphan_bare_value_fragment(fragment: str) -> bool:
+    """Return True if fragment contains typed facts/values with no subject/claim words."""
+    cleaned = unicodedata.normalize("NFKC", str(fragment or ""))
+    cleaned = _E_REF_BRACKET_GROUP_RE.sub(" ", cleaned)
+    cleaned = _E_REF_TOKEN_RE.sub(" ", cleaned)
+    cleaned = _LIST_MARKER_PREFIX_RE.sub("", cleaned.strip()).strip()
+    if not cleaned or not _extract_typed_facts(cleaned, is_claim=True):
+        return False
+    rem = cleaned
+    for pat in (
+        _DATE_YMD_RE,
+        _DATE_MD_RE,
+        _PCT_RE,
+        _CUR_SYMBOL_RE,
+        _CUR_SUFFIX_RE,
+        _HASH_CODE_RE,
+        _ARABIC_WITH_MEASURE_RE,
+        _ARABIC_WITH_UNIT_RE,
+        _ARABIC_BARE_RE,
+    ):
+        rem = pat.sub(" ", rem)
+    rem = re.sub(
+        r"(?:分别为?|依次为?|各自为?|\brespectively\b|和|与|以及|及|或|\band\b|\bor\b)",
+        " ",
+        rem,
+        flags=re.IGNORECASE,
+    )
+    rem = rem.strip(".,;:!?，。；：！？、\"'“”‘’()（）[]【】-—~ ")
+    cjk = re.findall(r"[\u4e00-\u9fff]", rem)
+    ascii_words = re.findall(r"[A-Za-z]{2,}", rem)
+    return not cjk and not ascii_words
+
+
 _CN_NUM_DIGITS: dict[str, int] = {
     "零": 0,
     "〇": 0,
@@ -1921,7 +1954,7 @@ _PARALLEL_SUBJECT_SPLIT_RE = re.compile(
     re.IGNORECASE,
 )
 _PARALLEL_RHS_SPLIT_RE = re.compile(
-    r"[、，,]|(?<=[°℃%0-9a-zA-Z）)])\s*(?:和|与|以及|及|\band\b)\s*",
+    r"[、，；;]|,(?!\d{3}(?:\D|$))|(?<=[°℃%0-9a-zA-Z）)])\s*(?:和|与|以及|及|\band\b)\s*",
     re.IGNORECASE,
 )
 _PARALLEL_METRIC_SUFFIX_RE = re.compile(
@@ -1930,23 +1963,28 @@ _PARALLEL_METRIC_SUFFIX_RE = re.compile(
 _STANDALONE_CLAUSE_COMMA_LOOKAHEAD_RE = re.compile(
     r"[，,]\s*(?=[^，,]{2,16}(?:温差|温度|读数|营收|收入|利润|成本|售价|价格|为|是|达|达到))"
 )
+_SHARED_TRAILING_UNIT_RE = re.compile(
+    rf"^(?:[-+−]|负)?\s*\d+(?:,\d{{3}})*(?:\.\d+)?\s*(?P<unit>%|[万亿kKmMbB]?\s*(?:{_MEASURE_UNIT_PAT}|美元|人民币|港币|港元|欧元|英镑|块钱|元|USD|CNY|RMB|EUR|GBP|HKD|{_CN_UNIT_PAT}|(?:{_EN_UNIT_PAT})\b))\s*$",
+    re.IGNORECASE,
+)
+_BARE_NUMBER_ONLY_RE = re.compile(r"^(?:[-+−]|负)?\s*\d+(?:,\d{3})*(?:\.\d+)?$")
 
 
 def _decompose_parallel_respectively_clause(
     text: str,
-) -> tuple[bool, list[tuple[str, list[_TypedFact]]], list[str]]:
+) -> tuple[bool, list[tuple[str, list[_TypedFact]]], list[str], set[str]]:
     """Pair LHS subjects and RHS values 1-to-1 for parallel enumerations (`分别` / `respectively`).
 
-    Returns ``(is_strict_parallel, paired_fact_groups, trailing_non_fact_parts)``.
+    Returns ``(is_strict_parallel, paired_fact_groups, trailing_non_fact_parts, promoted_bare_values)``.
     When ``is_strict_parallel`` is True and ``paired_fact_groups`` is empty (e.g. length mismatch),
     the caller must fail closed rather than falling back to unordered `、` splitting.
     """
     raw = str(text or "").strip()
     if not raw:
-        return False, [], []
+        return False, [], [], set()
     m_map = _PARALLEL_MAPPING_RE.search(raw)
     if m_map is None:
-        return False, [], []
+        return False, [], [], set()
 
     is_english_respectively = m_map.group(0).strip().lower() == "respectively"
     if is_english_respectively:
@@ -1956,46 +1994,14 @@ def _decompose_parallel_respectively_clause(
             re.IGNORECASE,
         )
         if verb_match is None:
-            return False, [], []
+            return False, [], [], set()
         lhs_raw = raw[: verb_match.start()].strip()
         rhs_raw = raw[verb_match.end() : m_map.start()].strip()
         after_raw = raw[m_map.end() :].strip(" ,，.")
     else:
         lhs_raw = raw[: m_map.start()].strip()
-        rhs_raw = raw[m_map.end() :].strip()
+        rhs_raw = raw[m_map.end() :].lstrip(" ：:").strip()
         after_raw = ""
-
-    lhs_clean = _LEADING_FRAMING_CLAUSE_RE.sub("", lhs_raw)
-    lhs_clean = _CITATION_FRAMING_LEADIN_RE.sub("", lhs_clean).strip()
-    lhs_clean = re.sub(
-        r"^(?:在|于|对于|关于|其中)\s*", "", lhs_clean
-    ).strip()
-
-    lhs_parts = [p.strip() for p in _PARALLEL_SUBJECT_SPLIT_RE.split(lhs_clean) if p and p.strip()]
-    lhs_facets = _extract_qualifier_facets(lhs_clean)
-    facet_vals_by_kind: dict[str, set[str]] = {}
-    for fk, fv in lhs_facets:
-        facet_vals_by_kind.setdefault(fk, set()).add(fv)
-    has_contrasting_lhs = (
-        any(len(vals) >= 2 for vals in facet_vals_by_kind.values())
-        or len(_extract_named_entities(lhs_clean)) >= 2
-        or len(lhs_parts) >= 2
-    )
-    if not has_contrasting_lhs or len(lhs_parts) < 2:
-        return False, [], []
-
-    # Extract shared metric suffix from the trailing LHS item (e.g. "午间的温差" or "午间温差")
-    shared_suffix = ""
-    last_lhs = lhs_parts[-1]
-    de_match = re.match(r"^(.+?)的(.+)$", last_lhs)
-    if de_match is not None and _extract_qualifier_facets(de_match.group(1)):
-        lhs_parts[-1] = de_match.group(1).strip()
-        shared_suffix = de_match.group(2).strip()
-    else:
-        suf_match = _PARALLEL_METRIC_SUFFIX_RE.match(last_lhs)
-        if suf_match is not None and _extract_qualifier_facets(suf_match.group(1)):
-            lhs_parts[-1] = suf_match.group(1).strip()
-            shared_suffix = suf_match.group(2).strip()
 
     rhs_chunks = [p.strip() for p in _PARALLEL_RHS_SPLIT_RE.split(rhs_raw) if p and p.strip()]
     rhs_fact_chunks: list[tuple[str, list[_TypedFact]]] = []
@@ -2010,20 +2016,92 @@ def _decompose_parallel_respectively_clause(
             trailing_non_fact.append(chunk)
     if after_raw:
         if _extract_typed_facts(after_raw, is_claim=True):
-            return True, [], []
+            return True, [], [], set()
         trailing_non_fact.append(after_raw)
 
-    if len(lhs_parts) != len(rhs_fact_chunks):
-        return True, [], []
+    lhs_clean = _LEADING_FRAMING_CLAUSE_RE.sub("", lhs_raw)
+    lhs_clean = _CITATION_FRAMING_LEADIN_RE.sub("", lhs_clean).strip()
+    lhs_clean = re.sub(
+        r"^(?:在|于|对于|关于|其中)\s*", "", lhs_clean
+    ).strip()
 
+    lhs_parts = [p.strip() for p in _PARALLEL_SUBJECT_SPLIT_RE.split(lhs_clean) if p and p.strip()]
+    shared_prefix = ""
+    prefix_non_fact: list[str] = []
+    if len(lhs_parts) > len(rhs_fact_chunks) >= 2 and re.search(r"[，,]", lhs_clean):
+        comma_segs = [s.strip() for s in re.split(r"[，,]+", lhs_clean) if s.strip()]
+        for k in range(1, len(comma_segs)):
+            cand_prefix_segs = comma_segs[:k]
+            cand_body = "，".join(comma_segs[k:]).strip()
+            if any(_extract_typed_facts(seg, is_claim=True) for seg in cand_prefix_segs):
+                break
+            cand_parts = [
+                p.strip() for p in _PARALLEL_SUBJECT_SPLIT_RE.split(cand_body) if p and p.strip()
+            ]
+            if len(cand_parts) == len(rhs_fact_chunks):
+                prefix_str = " ".join(cand_prefix_segs).strip()
+                prefix_facet_kinds = {fk for fk, _ in _extract_qualifier_facets(prefix_str)}
+                body_facet_kinds = {fk for fk, _ in _extract_qualifier_facets(cand_body)}
+                if not (prefix_facet_kinds & body_facet_kinds):
+                    shared_prefix = prefix_str
+                    prefix_non_fact = list(cand_prefix_segs)
+                    lhs_parts = cand_parts
+                    break
+
+    if len(lhs_parts) < 2:
+        return False, [], [], set()
+
+    # Extract shared metric suffix from the trailing LHS item (e.g. "午间的温差" or "午间温差")
+    shared_suffix = ""
+    last_lhs = lhs_parts[-1]
+    de_match = re.match(r"^(.+?)的(.+)$", last_lhs)
+    if de_match is not None and _extract_qualifier_facets(de_match.group(1)):
+        lhs_parts[-1] = de_match.group(1).strip()
+        shared_suffix = de_match.group(2).strip()
+    else:
+        suf_match = _PARALLEL_METRIC_SUFFIX_RE.match(last_lhs)
+        if suf_match is not None and _extract_qualifier_facets(suf_match.group(1)):
+            lhs_parts[-1] = suf_match.group(1).strip()
+            shared_suffix = suf_match.group(2).strip()
+
+    if len(lhs_parts) != len(rhs_fact_chunks):
+        return True, [], [], set()
+
+    shared_trailing_unit = ""
+    last_val_txt, last_val_facts = rhs_fact_chunks[-1]
+    if len(last_val_facts) == 1 and last_val_facts[0].kind in {"measure", "pct", "cur", "count"}:
+        m_unit = _SHARED_TRAILING_UNIT_RE.match(last_val_txt.strip())
+        if m_unit is not None:
+            shared_trailing_unit = m_unit.group("unit").strip()
+
+    promoted_bare_values: set[str] = set()
     paired_groups: list[tuple[str, list[_TypedFact]]] = []
-    for subj, (val_txt, _val_facts) in zip(lhs_parts, rhs_fact_chunks, strict=True):
-        synth = f"{subj} {shared_suffix} {val_txt}".strip() if shared_suffix else f"{subj} {val_txt}".strip()
+    for idx_pair, (subj, (val_txt, val_facts)) in enumerate(
+        zip(lhs_parts, rhs_fact_chunks, strict=True)
+    ):
+        effective_val = val_txt
+        if (
+            shared_trailing_unit
+            and idx_pair < len(rhs_fact_chunks) - 1
+            and len(val_facts) == 1
+            and val_facts[0].kind == "bare"
+            and _BARE_NUMBER_ONLY_RE.match(val_txt.strip())
+        ):
+            joiner = (
+                " "
+                if (shared_trailing_unit[0].isascii() and shared_trailing_unit[0].isalpha())
+                else ""
+            )
+            effective_val = f"{val_txt.strip()}{joiner}{shared_trailing_unit}"
+            promoted_bare_values.add(val_facts[0].value)
+        synth = " ".join(
+            p for p in (shared_prefix, subj, shared_suffix, effective_val) if p
+        ).strip()
         synth_facts = _extract_typed_facts(synth, is_claim=True)
         if not synth_facts:
-            return True, [], []
+            return True, [], [], set()
         paired_groups.append((synth, synth_facts))
-    return True, paired_groups, trailing_non_fact
+    return True, paired_groups, prefix_non_fact + trailing_non_fact, promoted_bare_values
 
 
 def _extract_domain_terms(
@@ -2377,6 +2455,11 @@ _CONCEPT_COVERAGE_TERMS: dict[str, tuple[str, ...]] = {
 }
 
 
+_RESIDUAL_SOURCE_LEADIN_RE = re.compile(
+    r"^(?:(?:本|该|此|当前)?(?:本地)?(?:文稿|文档|原文|材料|资料|笔记|视频|字幕|记录|内容))(?:明确)?(?:确认|指出|提到|说明|显示|记载|记录)[：:，,\s]*"
+)
+
+
 def _has_unsupported_residual_predicate(
     clean_clause: str,
     excerpts: Sequence[str],
@@ -2388,6 +2471,7 @@ def _has_unsupported_residual_predicate(
         return False
     probe = _LEADING_FRAMING_CLAUSE_RE.sub("", probe)
     probe = _CITATION_FRAMING_LEADIN_RE.sub("", probe).strip()
+    probe = _RESIDUAL_SOURCE_LEADIN_RE.sub("", probe).strip()
     if not probe:
         return False
 
@@ -2727,12 +2811,14 @@ def _evaluate_clause_against_cited_evidence(
             sub_span_group_ids: list[int] = []
             next_span_group_id = 1
             used_unpunctuated_span_split = False
+            promoted_bare_values: set[str] = set()
 
             parallel_candidate = clean_clause_probe
             parallel_extra_clauses: list[str] = []
-            if _PARALLEL_MAPPING_RE.search(clean_clause_probe):
+            m_par_map = _PARALLEL_MAPPING_RE.search(clean_clause_probe)
+            if m_par_map is not None:
                 m_extra = _STANDALONE_CLAUSE_COMMA_LOOKAHEAD_RE.search(clean_clause_probe)
-                if m_extra is not None and m_extra.start() > _PARALLEL_MAPPING_RE.search(clean_clause_probe).end():  # type: ignore[union-attr]
+                if m_extra is not None and m_extra.start() > m_par_map.end():
                     parallel_candidate = clean_clause_probe[: m_extra.start()].strip()
                     parallel_extra_clauses = [
                         part.strip()
@@ -2741,7 +2827,26 @@ def _evaluate_clause_against_cited_evidence(
                         )
                         if part.strip()
                     ]
-            is_full_parallel, full_paired, full_trailing = (
+                else:
+                    for m_comma in re.finditer(r"[，,]", clean_clause_probe):
+                        if m_comma.start() <= m_par_map.end():
+                            continue
+                        tail_slice = clean_clause_probe[m_comma.end() :].strip()
+                        if len(re.findall(r"[\u4e00-\u9fff]", tail_slice)) < 6:
+                            continue
+                        cand_prefix = clean_clause_probe[: m_comma.start()].strip()
+                        cand_ok, cand_groups, _, _ = _decompose_parallel_respectively_clause(
+                            cand_prefix
+                        )
+                        if cand_ok and cand_groups:
+                            parallel_candidate = cand_prefix
+                            parallel_extra_clauses = [
+                                part.strip()
+                                for part in re.split(r"[，,；;\n]+", tail_slice)
+                                if part.strip()
+                            ]
+                            break
+            is_full_parallel, full_paired, full_trailing, full_promoted = (
                 _decompose_parallel_respectively_clause(parallel_candidate)
             )
             if is_full_parallel:
@@ -2750,6 +2855,7 @@ def _evaluate_clause_against_cited_evidence(
                 sub_fact_groups.extend(full_paired)
                 sub_span_group_ids.extend([0] * len(full_paired))
                 non_fact_parts.extend(full_trailing)
+                promoted_bare_values.update(full_promoted)
                 for extra_part in parallel_extra_clauses:
                     ep_facts = _extract_typed_facts(extra_part, is_claim=True)
                     if ep_facts:
@@ -2764,13 +2870,16 @@ def _evaluate_clause_against_cited_evidence(
                     if part.strip()
                 ]
                 for cpart in comma_parts:
-                    is_p, p_groups, p_trail = _decompose_parallel_respectively_clause(cpart)
+                    is_p, p_groups, p_trail, p_promoted = _decompose_parallel_respectively_clause(
+                        cpart
+                    )
                     if is_p:
                         if not p_groups:
                             return False, "CITATION_FACT_CONFLICT", "REJECTED"
                         sub_fact_groups.extend(p_groups)
                         sub_span_group_ids.extend([0] * len(p_groups))
                         non_fact_parts.extend(p_trail)
+                        promoted_bare_values.update(p_promoted)
                     else:
                         for sub_item in re.split(r"、+", cpart):
                             sub_clean = sub_item.strip()
@@ -2902,7 +3011,16 @@ def _evaluate_clause_against_cited_evidence(
                     all_sub_supported
                     and covered_facts
                     and all(
-                        _fact_matches_in_sentence(cf, covered_facts) for cf in claim_facts
+                        _fact_matches_in_sentence(cf, covered_facts)
+                        or (
+                            cf.kind == "bare"
+                            and cf.value in promoted_bare_values
+                            and any(
+                                ef.value == cf.value and ef.kind != "bare"
+                                for ef in covered_facts
+                            )
+                        )
+                        for cf in claim_facts
                     )
                 ):
                     if not check_domain_support:
@@ -3141,6 +3259,84 @@ def _sanitize_citation_note(note_zh: str, excerpt: str) -> tuple[str, bool]:
     return safe_note, was_pruned
 
 
+def _parallel_inline_refs_consistent(
+    clause: str,
+    cited_excerpts: Mapping[str, str],
+    *,
+    check_domain_support: bool = True,
+    session_excerpts: Sequence[str] | None = None,
+) -> bool:
+    """Verify distributed per-value `[E#]` citations in parallel enumerations match paired claims."""
+    m_map = _PARALLEL_MAPPING_RE.search(clause)
+    if m_map is None:
+        return True
+    clean_clause = _E_REF_TOKEN_RE.sub(
+        " ", _E_REF_BRACKET_GROUP_RE.sub(" ", str(clause or ""))
+    ).strip()
+    is_p, paired_groups, _, _ = _decompose_parallel_respectively_clause(clean_clause)
+    if not is_p or not paired_groups:
+        return True
+
+    is_english_respectively = m_map.group(0).strip().lower() == "respectively"
+    if is_english_respectively:
+        verb_match = re.search(
+            r"\b(?:were|are|was|is|measured|recorded|reached)\b",
+            clause[: m_map.start()],
+            re.IGNORECASE,
+        )
+        if verb_match is None:
+            return True
+        rhs_raw = clause[verb_match.end() : m_map.start()].strip()
+    else:
+        rhs_raw = clause[m_map.end() :].lstrip(" ：:").strip()
+
+    # Protect commas inside `[E1, E2]` groups before splitting RHS chunks.
+    protected_rhs = re.sub(
+        r"\[[^\[\]]+\]",
+        lambda m: m.group(0).replace(",", "\x00").replace("，", "\x00"),
+        rhs_raw,
+    )
+    raw_chunks = [
+        p.replace("\x00", ",").strip()
+        for p in _PARALLEL_RHS_SPLIT_RE.split(protected_rhs)
+        if p and p.strip()
+    ]
+    raw_fact_chunks: list[str] = []
+    for chunk in raw_chunks:
+        chunk_no_refs = _E_REF_TOKEN_RE.sub(
+            " ", _E_REF_BRACKET_GROUP_RE.sub(" ", chunk)
+        ).strip()
+        if _extract_typed_facts(chunk_no_refs, is_claim=True):
+            raw_fact_chunks.append(chunk)
+        else:
+            break
+
+    if (
+        len(raw_fact_chunks) != len(paired_groups)
+        or sum(1 for ch in raw_fact_chunks if _extract_e_ref_nums(ch)) < 2
+    ):
+        return True
+
+    for (synth_text, _), raw_chunk in zip(paired_groups, raw_fact_chunks, strict=True):
+        c_nums = _extract_e_ref_nums(raw_chunk)
+        if not c_nums:
+            continue
+        c_excs = [
+            cited_excerpts[f"E{num}"]
+            for num in c_nums
+            if f"E{num}" in cited_excerpts
+        ]
+        ok_item, _, _ = _evaluate_clause_against_cited_evidence(
+            synth_text,
+            c_excs,
+            check_domain_support=check_domain_support,
+            session_excerpts=session_excerpts,
+        )
+        if not ok_item:
+            return False
+    return True
+
+
 def _prune_ungrounded_ref_clauses(
     text: str,
     valid_labels: set[str],
@@ -3183,30 +3379,208 @@ def _prune_ungrounded_ref_clauses(
         else:
             expanded_clauses.append((clause, delim))
 
+    # Re-merge semicolon-separated parallel RHS items (e.g. "上午、午间的温差分别为 8°C；9°C [E1][E6]")
+    merged_clauses: list[tuple[str, str]] = []
+    for cl_txt, cl_delim in expanded_clauses:
+        if merged_clauses:
+            prev_txt, prev_delim = merged_clauses[-1]
+            if (
+                prev_delim.strip() in {"；", ";"}
+                and _PARALLEL_MAPPING_RE.search(prev_txt) is not None
+                and (not _extract_e_ref_nums(prev_txt) or _is_orphan_bare_value_fragment(cl_txt))
+            ):
+                merged_clauses[-1] = (f"{prev_txt}{prev_delim}{cl_txt}", cl_delim)
+                continue
+        merged_clauses.append((cl_txt, cl_delim))
+    expanded_clauses = merged_clauses
+
     kept_clauses: list[tuple[str, str]] = []
+    dropped_prior_clause = False
     for clause, delim in expanded_clauses:
         nfkc_clause = unicodedata.normalize("NFKC", clause).strip()
         if "|" in nfkc_clause and re.fullmatch(r"[\s|:-]+", nfkc_clause):
+            dropped_prior_clause = True
             continue
         clause_nums = _extract_e_ref_nums(clause)
         has_invalid = any(f"E{num}" not in valid_labels for num in clause_nums)
         has_valid_ref = any(f"E{num}" in valid_labels for num in clause_nums)
         if not has_valid_ref:
+            dropped_prior_clause = True
             continue
         if "|" in nfkc_clause:
             if has_invalid or not _is_substantive_cited_subclause(clause):
+                dropped_prior_clause = True
                 continue
             kept_clauses.append((clause, delim))
+            dropped_prior_clause = False
             continue
 
         top_subs = _split_top_level_comma_clauses(clause)
         if len(top_subs) <= 1:
+            if dropped_prior_clause and _is_orphan_bare_value_fragment(clause):
+                if conflict_tracker is not None and cited_excerpts is not None:
+                    conflict_tracker.append("CITATION_FACT_CONFLICT")
+                dropped_prior_clause = True
+                continue
             if has_invalid or (
                 require_valid_ref_per_sentence and not _is_substantive_cited_subclause(clause)
             ):
+                dropped_prior_clause = True
                 continue
             kept_clauses.append((clause, delim))
+            dropped_prior_clause = False
             continue
+
+        if cited_excerpts is not None:
+            cited_sub_indices = [
+                i for i, (s_txt, _) in enumerate(top_subs) if _extract_e_ref_nums(s_txt)
+            ]
+            clean_whole_clause = _E_REF_TOKEN_RE.sub(
+                " ", _E_REF_BRACKET_GROUP_RE.sub(" ", clause)
+            ).strip()
+            m_par_whole = _PARALLEL_MAPPING_RE.search(clean_whole_clause)
+            is_parallel_clause = False
+            if m_par_whole is not None:
+                is_p_whole, _, _, _ = _decompose_parallel_respectively_clause(clean_whole_clause)
+                lhs_cand = re.sub(
+                    r"^(?:在|于|对于|关于|其中)\s*",
+                    "",
+                    _CITATION_FRAMING_LEADIN_RE.sub(
+                        "", _LEADING_FRAMING_CLAUSE_RE.sub("", clean_whole_clause[: m_par_whole.start()].strip())
+                    ).strip(),
+                ).strip()
+                is_parallel_clause = is_p_whole or (
+                    len([p for p in _PARALLEL_SUBJECT_SPLIT_RE.split(lhs_cand) if p and p.strip()]) >= 2
+                )
+            is_single_terminal_ref = (
+                cited_sub_indices == [len(top_subs) - 1]
+                and not has_invalid
+                and _is_substantive_cited_subclause(top_subs[-1][0])
+                and not _CITATION_FRAMING_LEADIN_RE.search(top_subs[-1][0])
+            )
+            is_distributed_parallel = (
+                is_parallel_clause
+                and len(cited_sub_indices) >= 2
+                and any(_is_orphan_bare_value_fragment(top_subs[i][0]) for i in cited_sub_indices[1:])
+            )
+            if is_distributed_parallel and has_invalid:
+                dropped_prior_clause = True
+                continue
+            if is_single_terminal_ref or (is_distributed_parallel and not has_invalid):
+                whole_ref_texts = [
+                    cited_excerpts[f"E{num}"]
+                    for num in clause_nums
+                    if f"E{num}" in cited_excerpts
+                ]
+                ok_whole, conflict_whole, grade_whole = _evaluate_clause_against_cited_evidence(
+                    clause,
+                    whole_ref_texts,
+                    check_domain_support=check_domain_support,
+                    session_excerpts=session_excerpts,
+                )
+                if ok_whole and is_parallel_clause and len(cited_sub_indices) >= 2:
+                    if not _parallel_inline_refs_consistent(
+                        clause,
+                        cited_excerpts,
+                        check_domain_support=check_domain_support,
+                        session_excerpts=session_excerpts,
+                    ):
+                        ok_whole = False
+                        conflict_whole = "CITATION_FACT_CONFLICT"
+                if ok_whole:
+                    whole_ev_sents: list[str] = []
+                    for exc in whole_ref_texts:
+                        parts = [
+                            s.strip()
+                            for s in re.split(r"[。！？!?；;，,\n]+", exc)
+                            if s.strip()
+                        ]
+                        whole_ev_sents.extend(parts if parts else [exc])
+                    all_prefixes_ok = True
+                    if is_single_terminal_ref:
+                        for sub, _ in top_subs[:-1]:
+                            if _extract_e_ref_nums(sub) or _extract_typed_facts(sub, is_claim=True):
+                                continue
+                            sub_chars = len(re.findall(r"[\u4e00-\u9fffA-Za-z]", sub))
+                            sub_facets = _extract_qualifier_facets(sub)
+                            is_framing_or_scope = bool(
+                                _LEADING_FRAMING_CLAUSE_RE.search(sub.strip())
+                                or _ATTRIBUTION_VERB_RE.search(sub)
+                                or sub_facets
+                            )
+                            if is_parallel_clause:
+                                if sub_chars >= 4 and not is_framing_or_scope:
+                                    if not _is_non_fact_subclause_supported(
+                                        sub, whole_ref_texts, whole_ev_sents
+                                    ):
+                                        all_prefixes_ok = False
+                                        break
+                                elif (
+                                    sub_facets
+                                    and whole_ref_texts
+                                    and all(
+                                        _qualifier_facets_conflict(sub_facets, exc)
+                                        for exc in whole_ref_texts
+                                    )
+                                ):
+                                    all_prefixes_ok = False
+                                    break
+                            elif is_framing_or_scope:
+                                if sub_chars >= 4 and not (
+                                    _LEADING_FRAMING_CLAUSE_RE.search(sub.strip())
+                                    or _ATTRIBUTION_VERB_RE.search(sub)
+                                ):
+                                    if not _is_non_fact_subclause_supported(
+                                        sub, whole_ref_texts, whole_ev_sents
+                                    ):
+                                        all_prefixes_ok = False
+                                        break
+                                if (
+                                    sub_facets
+                                    and whole_ref_texts
+                                    and all(
+                                        _qualifier_facets_conflict(sub_facets, exc)
+                                        for exc in whole_ref_texts
+                                    )
+                                ):
+                                    all_prefixes_ok = False
+                                    break
+                            elif sub_chars >= 4:
+                                if not _is_non_fact_subclause_supported(
+                                    sub, whole_ref_texts, whole_ev_sents
+                                ):
+                                    all_prefixes_ok = False
+                                    break
+                            else:
+                                all_prefixes_ok = False
+                                break
+                    if all_prefixes_ok:
+                        if grade_tracker is not None:
+                            grade_tracker.append(grade_whole)
+                        kept_clauses.append((clause, delim))
+                        dropped_prior_clause = False
+                        continue
+                else:
+                    if is_parallel_clause:
+                        if conflict_tracker is not None and conflict_whole:
+                            conflict_tracker.append(conflict_whole)
+                        dropped_prior_clause = True
+                        continue
+                    lead_sub = top_subs[0][0]
+                    lead_facets = _extract_qualifier_facets(lead_sub)
+                    if (
+                        lead_facets
+                        and not _extract_typed_facts(lead_sub, is_claim=True)
+                        and whole_ref_texts
+                        and all(
+                            _qualifier_facets_conflict(lead_facets, exc)
+                            for exc in whole_ref_texts
+                        )
+                    ):
+                        if conflict_tracker is not None and conflict_whole:
+                            conflict_tracker.append(conflict_whole)
+                        dropped_prior_clause = True
+                        continue
 
         # Multi-subclause sentence: prune every comma sub-clause lacking valid citation
         # (including valid+uncited mixes as well as valid+invalid mixes).
@@ -3295,7 +3669,9 @@ def _prune_ungrounded_ref_clauses(
             for s_txt, _ in kept_subs
         )
         if not kept_subs or not has_any_valid_in_kept:
+            dropped_prior_clause = True
             continue
+        conflict_added_for_clause = False
         if cited_excerpts is not None:
             # Verify each substantive cited sub-clause independently so a valid fact survives
             # while an adjacent contradicting/unverified sub-clause (G11) is cleanly isolated.
@@ -3334,6 +3710,7 @@ def _prune_ungrounded_ref_clauses(
                 else:
                     if conflict_tracker is not None and conflict_sub:
                         conflict_tracker.append(conflict_sub)
+                        conflict_added_for_clause = True
                 pending_prefix = []
             if pending_prefix:
                 pending_probe = "".join(
@@ -3358,8 +3735,27 @@ def _prune_ungrounded_ref_clauses(
                         checked_subs.extend(pending_prefix)
                     elif conflict_tracker is not None and conflict_pend:
                         conflict_tracker.append(conflict_pend)
+                        conflict_added_for_clause = True
+            if len(checked_subs) < len(top_subs):
+                checked_subs = [
+                    (s_txt, s_sep)
+                    for s_txt, s_sep in checked_subs
+                    if not _is_orphan_bare_value_fragment(s_txt)
+                ]
             kept_subs = checked_subs
             if not kept_subs:
+                if conflict_tracker is not None and not conflict_added_for_clause:
+                    conflict_tracker.append("CITATION_FACT_CONFLICT")
+                dropped_prior_clause = True
+                continue
+        elif len(kept_subs) < len(top_subs):
+            kept_subs = [
+                (s_txt, s_sep)
+                for s_txt, s_sep in kept_subs
+                if not _is_orphan_bare_value_fragment(s_txt)
+            ]
+            if not kept_subs:
+                dropped_prior_clause = True
                 continue
         rejoined = ""
         for k_i, (s_txt, s_sep) in enumerate(kept_subs):
@@ -3367,6 +3763,7 @@ def _prune_ungrounded_ref_clauses(
             if k_i < len(kept_subs) - 1:
                 rejoined += s_sep or "，"
         kept_clauses.append((rejoined, delim))
+        dropped_prior_clause = False
 
     # Also enforce consistency for single-subclause sentences and table rows before joining
     if cited_excerpts is not None:
@@ -3389,6 +3786,19 @@ def _prune_ungrounded_ref_clauses(
             if not ok_consistent:
                 if conflict_tracker is not None and conflict_code:
                     conflict_tracker.append(conflict_code)
+                continue
+            if (
+                _PARALLEL_MAPPING_RE.search(c_txt) is not None
+                and len(_extract_e_ref_nums(c_txt)) >= 2
+                and not _parallel_inline_refs_consistent(
+                    c_txt,
+                    cited_excerpts,
+                    check_domain_support=check_domain_support,
+                    session_excerpts=session_excerpts,
+                )
+            ):
+                if conflict_tracker is not None:
+                    conflict_tracker.append("CITATION_FACT_CONFLICT")
                 continue
             if grade_tracker is not None:
                 grade_tracker.append(grade_consistent)

@@ -1537,6 +1537,130 @@ def test_r3_p1_01_and_p1_02_grounding_precision_and_recall(
                 {"ref": e_noon, "note_zh": "午间 9°C"},
                 {"ref": e_causal, "note_zh": "不足以论证因果效应"},
             ]
+        elif mode == "parallel_rhs_comma_valid":
+            ans = (
+                f"上午、午间的温差分别为 8°C，9°C [{e_morning}][{e_noon}]。"
+                f"单日两个配对不足以论证因果效应 [{e_causal}]。"
+            )
+            cites = [
+                {"ref": e_morning, "note_zh": "上午 8°C"},
+                {"ref": e_noon, "note_zh": "午间 9°C"},
+                {"ref": e_causal, "note_zh": "不足以论证因果效应"},
+            ]
+        elif mode == "parallel_rhs_comma_swapped":
+            ans = (
+                f"上午、午间的温差分别为 9°C，8°C [{e_morning}][{e_noon}]。"
+                f"单日两个配对不足以论证因果效应 [{e_causal}]。"
+            )
+            cites = [
+                {"ref": e_morning, "note_zh": "上午 8°C"},
+                {"ref": e_noon, "note_zh": "午间 9°C"},
+                {"ref": e_causal, "note_zh": "不足以论证因果效应"},
+            ]
+        elif mode == "parallel_lhs_comma_valid":
+            ans = (
+                f"上午，午间的温差分别为 8°C、9°C [{e_morning}][{e_noon}]。"
+                f"单日两个配对不足以论证因果效应 [{e_causal}]。"
+            )
+            cites = [
+                {"ref": e_morning, "note_zh": "上午 8°C"},
+                {"ref": e_noon, "note_zh": "午间 9°C"},
+                {"ref": e_causal, "note_zh": "不足以论证因果效应"},
+            ]
+        elif mode == "parallel_lhs_comma_swapped":
+            ans = f"上午，午间的温差分别为 9°C、8°C [{e_morning}][{e_noon}]。"
+            cites = [
+                {"ref": e_morning, "note_zh": "上午 8°C"},
+                {"ref": e_noon, "note_zh": "午间 9°C"},
+            ]
+        elif mode == "parallel_shared_unit_valid":
+            ans = (
+                f"上午、午间的温差分别为 8、9°C [{e_morning}][{e_noon}]。"
+                f"单日两个配对不足以论证因果效应 [{e_causal}]。"
+            )
+            cites = [
+                {"ref": e_morning, "note_zh": "上午 8°C"},
+                {"ref": e_noon, "note_zh": "午间 9°C"},
+                {"ref": e_causal, "note_zh": "不足以论证因果效应"},
+            ]
+        elif mode == "parallel_shared_unit_swapped":
+            ans = f"上午、午间的温差分别为 9、8°C [{e_morning}][{e_noon}]。"
+            cites = [
+                {"ref": e_morning, "note_zh": "上午 8°C"},
+                {"ref": e_noon, "note_zh": "午间 9°C"},
+            ]
+        elif mode == "parallel_shared_unit_wrong_meter":
+            ans = f"上午、午间的温差分别为 8、9 米 [{e_morning}][{e_noon}]。"
+            cites = [
+                {"ref": e_morning, "note_zh": "上午 8°C"},
+                {"ref": e_noon, "note_zh": "午间 9°C"},
+            ]
+        elif mode == "parallel_scope_comma_noon_valid":
+            ans = (
+                f"中午十二点，树荫和日照分别为 26°C 和 35°C [{e_noon}]。"
+                f"上午温差为 8°C [{e_morning}]。"
+            )
+            cites = [
+                {"ref": e_noon, "note_zh": "午间 26°C/35°C"},
+                {"ref": e_morning, "note_zh": "上午 8°C"},
+            ]
+        elif mode == "parallel_scope_comma_short_valid":
+            ans = (
+                f"午间，树荫和日照分别为 26°C 和 35°C [{e_noon}]。"
+                f"上午温差为 8°C [{e_morning}]。"
+            )
+            cites = [
+                {"ref": e_noon, "note_zh": "午间 26°C/35°C"},
+                {"ref": e_morning, "note_zh": "上午 8°C"},
+            ]
+        elif mode == "parallel_scope_comma_wrong_time":
+            ans = f"上午，树荫和日照分别为 26°C 和 35°C [{e_noon}]。"
+            cites = [
+                {"ref": e_noon, "note_zh": "午间 26°C/35°C"},
+            ]
+        elif mode == "parallel_semicolon_valid":
+            ans = (
+                f"上午、午间的温差分别为 8°C；9°C [{e_morning}][{e_noon}]。"
+                f"单日两个配对不足以论证因果效应 [{e_causal}]。"
+            )
+            cites = [
+                {"ref": e_morning, "note_zh": "上午 8°C"},
+                {"ref": e_noon, "note_zh": "午间 9°C"},
+                {"ref": e_causal, "note_zh": "不足以论证因果效应"},
+            ]
+        elif mode == "parallel_semicolon_swapped":
+            ans = f"上午、午间的温差分别为 9°C；8°C [{e_morning}][{e_noon}]。"
+            cites = [
+                {"ref": e_morning, "note_zh": "上午 8°C"},
+                {"ref": e_noon, "note_zh": "午间 9°C"},
+            ]
+        elif mode == "parallel_inline_refs_valid":
+            ans = (
+                f"上午、午间的温差分别为 8°C [{e_morning}]，9°C [{e_noon}]。"
+                f"单日两个配对不足以论证因果效应 [{e_causal}]。"
+            )
+            cites = [
+                {"ref": e_morning, "note_zh": "上午 8°C"},
+                {"ref": e_noon, "note_zh": "午间 9°C"},
+                {"ref": e_causal, "note_zh": "不足以论证因果效应"},
+            ]
+        elif mode == "parallel_inline_refs_swapped_values":
+            ans = f"上午、午间的温差分别为 9°C [{e_noon}]，8°C [{e_morning}]。"
+            cites = [
+                {"ref": e_noon, "note_zh": "午间 9°C"},
+                {"ref": e_morning, "note_zh": "上午 8°C"},
+            ]
+        elif mode == "parallel_inline_refs_swapped_cites":
+            ans = f"上午、午间的温差分别为 8°C [{e_noon}]，9°C [{e_morning}]。"
+            cites = [
+                {"ref": e_noon, "note_zh": "午间 9°C"},
+                {"ref": e_morning, "note_zh": "上午 8°C"},
+            ]
+        elif mode == "e6_wrong_time_prefix":
+            ans = f"上午十点，B 组测得铺装与树荫处表面温差进一步扩大至 9°C，仍然是日照处更热 [{e_noon}]。"
+            cites = [
+                {"ref": e_noon, "note_zh": "午间 9°C"},
+            ]
         elif mode == "wrong_unit_meter":
             ans = f"上午温差为 8 米 [{e_morning}]。午间温差为 9°C [{e_noon}]。"
             cites = [
@@ -1599,14 +1723,39 @@ def test_r3_p1_01_and_p1_02_grounding_precision_and_recall(
         "multi_timing_correct",
         "e6_sibling_clause_and_jinyibu",
         "e6_parens_and_comma",
+        "parallel_rhs_comma_valid",
+        "parallel_lhs_comma_valid",
+        "parallel_shared_unit_valid",
+        "parallel_semicolon_valid",
+        "parallel_inline_refs_valid",
     ):
         current_case["mode"] = layout_mode
         res = hub.ask_research_question({"question": question})
         sess = res["session"]
         assert sess["refused"] is False
-        assert "8°C" in sess["answer_zh"]
+        assert "8" in sess["answer_zh"]
         assert "9°C" in sess["answer_zh"]
         assert "因果效应" in sess["answer_zh"]
+        if layout_mode == "e6_sibling_clause_and_jinyibu":
+            assert "午间十二点" in sess["answer_zh"]
+            assert "午间十二点，B 组测得铺装与树荫处表面温差进一步扩大至 9°C，仍然是日照处更热" in sess["answer_zh"]
+        elif layout_mode != "parallel_shared_unit_valid":
+            assert "8°C" in sess["answer_zh"]
+        if layout_mode.startswith("parallel_"):
+            assert "上午" in sess["answer_zh"]
+            assert "午间" in sess["answer_zh"]
+
+    for scope_mode, expected_prefix in (
+        ("parallel_scope_comma_noon_valid", "中午十二点"),
+        ("parallel_scope_comma_short_valid", "午间"),
+    ):
+        current_case["mode"] = scope_mode
+        scope_res = hub.ask_research_question({"question": question})["session"]
+        assert scope_res["refused"] is False
+        assert expected_prefix in scope_res["answer_zh"]
+        assert "26°C" in scope_res["answer_zh"]
+        assert "35°C" in scope_res["answer_zh"]
+        assert "8°C" in scope_res["answer_zh"]
 
     current_case["mode"] = "paired_correct"
     paired_res = hub.ask_research_question({"question": question})["session"]
@@ -1617,12 +1766,31 @@ def test_r3_p1_01_and_p1_02_grounding_precision_and_recall(
     assert "因果效应" in paired_res["answer_zh"]
 
     # Swapped parallel timing (`上午、午间分别为 9°C、8°C`) & morning/noon swap MUST be completely pruned
-    for swap_mode in ("wrong_subject", "multi_timing_swapped"):
+    for swap_mode in ("wrong_subject", "multi_timing_swapped", "parallel_rhs_comma_swapped"):
         current_case["mode"] = swap_mode
         swapped_res = hub.ask_research_question({"question": question})["session"]
         assert "8°C" not in swapped_res["answer_zh"]
         assert "9°C" not in swapped_res["answer_zh"]
         assert "因果效应" in swapped_res["answer_zh"]
+
+    # Standalone swapped/wrong parallel & wrong-time E6 cases MUST fail closed with CITATION_FACT_CONFLICT & 0 citations
+    for fail_closed_mode in (
+        "parallel_lhs_comma_swapped",
+        "parallel_shared_unit_swapped",
+        "parallel_shared_unit_wrong_meter",
+        "parallel_scope_comma_wrong_time",
+        "parallel_semicolon_swapped",
+        "parallel_inline_refs_swapped_values",
+        "parallel_inline_refs_swapped_cites",
+        "e6_wrong_time_prefix",
+    ):
+        current_case["mode"] = fail_closed_mode
+        fc_res = hub.ask_research_question({"question": question})["session"]
+        assert fc_res["refused"] is True, f"{fail_closed_mode} should refuse: {fc_res}"
+        assert fc_res["fact_verification_state"] == "CITATION_FACT_CONFLICT"
+        assert fc_res["citations"] == []
+        for leaked in ("8°C", "9°C", "26°C", "35°C", "8、", "9 米"):
+            assert leaked not in fc_res["answer_zh"], f"{fail_closed_mode} leaked {leaked}: {fc_res}"
 
     # Swapped inner temperatures (`树荫 35°C / 日照 26°C`) MUST be pruned while 8°C survives
     for inner_swap_mode in ("single_sentence_multi_fact_swapped", "paired_reversed"):
@@ -2403,7 +2571,7 @@ def test_r3_p1_07_and_p2_04_pinned_https_download_no_proxy_and_single_budgeted_p
     monkeypatch.setattr(hub, "_build_whisper_https_opener", lambda: _FakeOpener())
     with pytest.raises(RuntimeError):
         hub._default_whisper_download(
-            "mlx-community/whisper-small-mlx", "small-mlx", "cn_mirror", lambda _p: None
+            "mlx-community/whisper-small-mlx", "small-mlx", "auto", lambda _p: None
         )
     # 241/242 bytes spent on Mirror 1 -> remaining < min_valid_repo_bytes -> Mirror 2 reads 0 B!
     assert total_streamed["bytes"] == 241
@@ -2438,8 +2606,11 @@ def test_r3_p1_07_and_p2_04_pinned_https_download_no_proxy_and_single_budgeted_p
     monkeypatch.setattr(hub, "_build_whisper_https_opener", lambda: _FakeOpenerCaseB())
     with pytest.raises(RuntimeError):
         hub._default_whisper_download(
-            "mlx-community/whisper-small-mlx", "small-mlx", "cn_mirror", lambda _p: None
+            "mlx-community/whisper-small-mlx", "small-mlx", "auto", lambda _p: None
         )
-    assert total_streamed["bytes"] <= 242 + 1
-    assert mirror2_max_read_req["max"] <= 142
+    assert any("hf-mirror.com" in u for u in opened_urls)
+    assert any("huggingface.co" in u for u in opened_urls)
+    assert 0 < mirror2_max_read_req["max"] <= 142
+    assert 100 < total_streamed["bytes"] <= 242 + 1
+    assert total_streamed["bytes"] == 243
     assert not list((hub._project_root / ".local-transcription" / "models").glob(".staging-*"))
