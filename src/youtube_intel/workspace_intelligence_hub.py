@@ -1600,6 +1600,15 @@ def _extract_typed_facts(text: str, *, is_claim: bool = False) -> list[_TypedFac
             _add("count", unit_cls, _fmt_decimal(val), m.group(0))
     masked = _ARABIC_WITH_UNIT_RE.sub(" ", masked)
 
+    # Mask clock-time expressions before bare Arabic number extraction (handled by clock_time qualifier facet)
+    clock_spans = _extract_clock_times_with_spans(masked)
+    if clock_spans:
+        masked_chars = list(masked)
+        for c_start, c_end, _hhmm in clock_spans:
+            for c_pos in range(c_start, c_end):
+                masked_chars[c_pos] = " "
+        masked = "".join(masked_chars)
+
     # 8. Remaining bare Arabic numbers (not bound to units)
     for m in _ARABIC_BARE_RE.finditer(masked):
         val = _scale_decimal(m.group(2), m.group(3), m.group(1))
@@ -1681,7 +1690,7 @@ def _normalize_anchor_text(text: str) -> str:
     norm = _TREND_UP_RE.sub(" ", norm)
     norm = _TREND_DOWN_RE.sub(" ", norm)
     # Canonicalize tight synonyms before anchor/overlap checks
-    for src, dst in (("营收", "收入"), ("销售额", "销售"), ("共销售", "销售"), ("客单价", "售价"), ("价格", "售价"), ("午间", "中午"), ("revenue", "income"), ("sales", "sale")):
+    for src, dst in (("营收", "收入"), ("销售额", "销售"), ("共销售", "销售"), ("客单价", "售价"), ("价格", "售价"), ("午间", "中午"), ("因果关系", "因果效应"), ("revenue", "income"), ("sales", "sale")):
         norm = norm.replace(src, dst)
     return norm
 
@@ -1847,10 +1856,125 @@ _GROUP_LABEL_FACET_RE = re.compile(
     r"(?<![A-Za-z0-9])([A-Za-z])\s*组|\bgroup\s+([A-Za-z])\b",
     re.IGNORECASE,
 )
+_CLOCK_PERIOD_RE = re.compile(
+    r"(?P<period>上午|早上|早晨|清晨|凌晨|中午|午间|正午|下午|午后|傍晚|晚上|夜间|夜晚)\s*"
+    r"(?:(?P<chour>\d{1,2})\s*[:：]\s*(?P<cmin>\d{2})"
+    r"|(?P<hour>\d{1,2}|[零〇一二两三四五六七八九十]{1,3})\s*(?:点|(?<!小)时)"
+    r"(?P<suffix>钟|整|半|(?:[零〇一二两三四五六七八九十]{1,3}|\d{1,2})\s*分|[一三]刻)?)"
+)
+_CLOCK_NON_TIME_FOLLOW_PAT = (
+    r"原因|建议|说明|总结|结论|要求|问题|意见|理由|体会|区别|差异|优势|特点|特征|要素|原则|标准|条件|步骤|方面|个|项|条|\d|\."
+)
+_CLOCK_STANDALONE_ZH_RE = re.compile(
+    r"(?<![A-Za-z0-9./#第零〇一二两三四五六七八九十百千万亿小数百分])"
+    r"(?:"
+    r"(?P<hour_sfx>\d{1,2}|[零〇一二两三四五六七八九十]{1,3})\s*点(?P<suffix>钟|整|半|(?:[零〇一二两三四五六七八九十]{1,3}|\d{1,2})\s*分|[一三]刻)"
+    rf"|(?P<hour_bare>(?:1\d|2[0-3]|[0-9])|二十[零〇一二三四]?|十[一二三四五六七八九]?|[四五六七八九零〇])\s*点(?!{_CLOCK_NON_TIME_FOLLOW_PAT})"
+    r")"
+)
+_CLOCK_EN_RE = re.compile(
+    r"\b(?P<hour>1[0-2]|0?[1-9]|2[0-3]|0)(?::(?P<min>[0-5]\d))?\s*(?P<ampm>a\.?m\.?|p\.?m\.?|o'clock)\b",
+    re.IGNORECASE,
+)
+
+
+def _parse_clock_int(raw: str) -> int | None:
+    s = str(raw or "").strip()
+    if not s:
+        return None
+    if re.fullmatch(r"\d{1,2}", s):
+        return int(s)
+    val = _chinese_numeral_to_decimal(s)
+    return int(val) if val is not None else None
+
+
+def _parse_clock_suffix_minutes(suffix: str | None) -> int | None:
+    s = str(suffix or "").strip()
+    if not s or s in {"钟", "整"}:
+        return 0
+    if s == "半":
+        return 30
+    if s == "一刻":
+        return 15
+    if s == "三刻":
+        return 45
+    if s.endswith("分"):
+        num = _parse_clock_int(s[:-1].strip())
+        return num if (num is not None and 0 <= num <= 59) else None
+    return None
+
+
+def _canonicalize_clock_hhmm(hour: int, minute: int, period: str = "") -> str | None:
+    if not (0 <= hour <= 24) or not (0 <= minute <= 59) or (hour == 24 and minute > 0):
+        return None
+    if hour == 24:
+        hour = 0
+    p = period.strip().lower()
+    if p in {"下午", "午后", "傍晚", "晚上", "夜间", "夜晚", "pm", "p.m.", "p.m"} and 1 <= hour <= 11:
+        hour += 12
+    elif p in {"中午", "午间", "正午"} and 1 <= hour <= 3:
+        hour += 12
+    elif p in {"凌晨", "am", "a.m.", "a.m"} and hour == 12:
+        hour = 0
+    return f"{hour:02d}:{minute:02d}"
+
+
+def _extract_clock_times_with_spans(text: str) -> list[tuple[int, int, str]]:
+    """Extract canonical ``HH:MM`` clock timestamps with non-overlapping character spans."""
+    raw = str(text or "")
+    if not raw:
+        return []
+    hits: list[tuple[int, int, str]] = []
+
+    def _overlaps(s_idx: int, e_idx: int) -> bool:
+        return any(s_idx < hs_e and e_idx > hs_s for hs_s, hs_e, _ in hits)
+
+    for m in _CLOCK_PERIOD_RE.finditer(raw):
+        period = m.group("period") or ""
+        if m.group("chour") is not None:
+            h_val = _parse_clock_int(m.group("chour"))
+            min_val = _parse_clock_int(m.group("cmin"))
+        else:
+            h_val = _parse_clock_int(m.group("hour") or "")
+            min_val = _parse_clock_suffix_minutes(m.group("suffix"))
+        if h_val is None or min_val is None:
+            continue
+        hhmm = _canonicalize_clock_hhmm(h_val, min_val, period)
+        if hhmm is not None:
+            hits.append((m.start(), m.end(), hhmm))
+
+    for m in _CLOCK_STANDALONE_ZH_RE.finditer(raw):
+        if _overlaps(m.start(), m.end()):
+            continue
+        if m.group("hour_sfx") is not None:
+            h_val = _parse_clock_int(m.group("hour_sfx"))
+            min_val = _parse_clock_suffix_minutes(m.group("suffix"))
+        else:
+            h_val = _parse_clock_int(m.group("hour_bare") or "")
+            min_val = 0
+        if h_val is None or min_val is None:
+            continue
+        hhmm = _canonicalize_clock_hhmm(h_val, min_val, "")
+        if hhmm is not None:
+            hits.append((m.start(), m.end(), hhmm))
+
+    for m in _CLOCK_EN_RE.finditer(raw):
+        if _overlaps(m.start(), m.end()):
+            continue
+        h_val = _parse_clock_int(m.group("hour") or "")
+        min_val = _parse_clock_int(m.group("min")) if m.group("min") is not None else 0
+        if h_val is None or min_val is None:
+            continue
+        hhmm = _canonicalize_clock_hhmm(h_val, min_val, m.group("ampm") or "")
+        if hhmm is not None:
+            hits.append((m.start(), m.end(), hhmm))
+
+    hits.sort(key=lambda item: item[0])
+    return hits
 
 
 def _extract_qualifier_facets(text: str) -> set[tuple[str, str]]:
-    """Extract mutually-exclusive slot-qualifier facets (e.g. time_of_day, group_label, shade/sun)."""
+    """Extract mutually-exclusive slot-qualifier facets (e.g. time_of_day, clock_time, group_label, shade/sun)."""
     cleaned = _E_REF_TOKEN_RE.sub(
         " ",
         _E_REF_BRACKET_GROUP_RE.sub(
@@ -1861,6 +1985,8 @@ def _extract_qualifier_facets(text: str) -> set[tuple[str, str]]:
     for kind, val, pat in _QUALIFIER_FACET_PATTERNS:
         if pat.search(cleaned):
             facets.add((kind, val))
+    for _cs, _ce, hhmm in _extract_clock_times_with_spans(cleaned):
+        facets.add(("clock_time", hhmm))
     for m in _GROUP_LABEL_FACET_RE.finditer(cleaned):
         letter = (m.group(1) or m.group(2) or "").strip().lower()
         if letter:
@@ -1873,6 +1999,8 @@ def _qualifier_facets_conflict(
     frag: str,
     parent_sentence: str | None = None,
     parent_excerpt: str | None = None,
+    *,
+    allow_multi_period_summary: bool = False,
 ) -> bool:
     """Reject claims whose slot qualifiers disagree with the fragment or excerpt context."""
     if not claim_facets:
@@ -1882,8 +2010,41 @@ def _qualifier_facets_conflict(
     for ctx in (parent_sentence, parent_excerpt):
         if ctx and ctx != frag:
             context_facets |= _extract_qualifier_facets(ctx)
+    has_multi_period_marker = False
+    if (
+        allow_multi_period_summary
+        and len({v for k, v in claim_facets if k == "time_of_day"}) >= 2
+    ):
+        ctx_for_summary = parent_sentence if parent_sentence is not None else frag
+        has_multi_period_marker = any(
+            ("时段" in seg or "配对" in seg)
+            and not any(
+                ek == "time_of_day" for ek, _ in _extract_qualifier_facets(seg)
+            )
+            for seg in (
+                [
+                    s.strip()
+                    for s in re.split(r"[。！？!?；;\n]+", ctx_for_summary)
+                    if s.strip()
+                ]
+                or [ctx_for_summary]
+            )
+        )
     for kind, val in claim_facets:
         frag_vals = {ev_val for ek, ev_val in frag_facets if ek == kind}
+        if kind == "clock_time":
+            ev_clock_vals = frag_vals | {
+                ev_val for ek, ev_val in context_facets if ek == "clock_time"
+            }
+            if val not in ev_clock_vals:
+                return True
+            continue
+        if (
+            kind == "time_of_day"
+            and has_multi_period_marker
+            and (not frag_vals or parent_sentence is None)
+        ):
+            continue
         if frag_vals:
             if val not in frag_vals:
                 return True
@@ -2305,9 +2466,14 @@ def _atomic_fragment_supports_facts(
     frag: str,
     parent_sentence: str | None = None,
     parent_excerpt: str | None = None,
+    allow_multi_period_summary: bool = False,
 ) -> bool:
     if claim_facets and _qualifier_facets_conflict(
-        claim_facets, frag, parent_sentence, parent_excerpt
+        claim_facets,
+        frag,
+        parent_sentence,
+        parent_excerpt,
+        allow_multi_period_summary=allow_multi_period_summary,
     ):
         return False
     if _atomic_sentence_supports_claim(
@@ -2747,6 +2913,9 @@ def _evaluate_clause_against_cited_evidence(
         ):
             return False, "CITATION_FACT_CONFLICT", "REJECTED"
         claim_facets = _extract_qualifier_facets(clean_clause_probe)
+        allow_multi_period = not any(
+            f.kind in {"measure", "pct", "cur"} for f in claim_facts
+        )
         matched_atomic_sents = [
             frag
             for frag, parent_sent, parent_exc in ev_clause_records
@@ -2761,7 +2930,11 @@ def _evaluate_clause_against_cited_evidence(
                 ev_sent=frag,
             )
             and not _qualifier_facets_conflict(
-                claim_facets, frag, parent_sent, parent_exc
+                claim_facets,
+                frag,
+                parent_sent,
+                parent_exc,
+                allow_multi_period_summary=allow_multi_period,
             )
         ]
         if not matched_atomic_sents and len(claim_facts) == 1:
@@ -2780,6 +2953,7 @@ def _evaluate_clause_against_cited_evidence(
                     frag=frag,
                     parent_sentence=parent_sent,
                     parent_excerpt=parent_exc,
+                    allow_multi_period_summary=allow_multi_period,
                 )
             ]
         if matched_atomic_sents:
@@ -2936,7 +3110,7 @@ def _evaluate_clause_against_cited_evidence(
                     existing_sub_kinds = {fk for fk, _ in sub_facets}
                     for fk, fv in claim_facets:
                         if (
-                            fk in {"time_of_day", "group_label", "half_year", "quarter"}
+                            fk in {"time_of_day", "clock_time", "group_label", "half_year", "quarter"}
                             and facet_counts.get(fk, 0) == 1
                             and fk not in existing_sub_kinds
                         ):
@@ -3081,13 +3255,20 @@ def _evaluate_clause_against_cited_evidence(
             if all(_has_explicit_negation(s) != probe_neg for s in matched_sents):
                 return False, "CITATION_FACT_CONFLICT", "REJECTED"
 
+    non_num_facets = _extract_qualifier_facets(clean_clause_probe)
     non_num_group_facets = {
-        f
-        for f in _extract_qualifier_facets(clean_clause_probe)
-        if f[0] in {"group_label", "exp_role"}
+        f for f in non_num_facets if f[0] in {"group_label", "exp_role"}
     }
-    if non_num_group_facets and excerpts and all(
-        _qualifier_facets_conflict(non_num_group_facets, exc) for exc in excerpts
+    non_num_conflict_facets = {
+        f
+        for f in non_num_facets
+        if f[0] in {"group_label", "exp_role", "clock_time", "time_of_day"}
+    }
+    if non_num_conflict_facets and excerpts and all(
+        _qualifier_facets_conflict(
+            non_num_conflict_facets, exc, allow_multi_period_summary=True
+        )
+        for exc in excerpts
     ):
         return False, "CITATION_FACT_CONFLICT", "REJECTED"
 
@@ -14862,30 +15043,6 @@ class WorkspaceIntelligenceHub:
 
         briefs_map = self.get_video_briefs_map()
         videos_by_id = {v.video_id: v for v in self._load_all_videos()}
-        grouped_topics = self._collect_topic_brief_entries()
-
-        ordered_topic_names: list[str] = []
-        for t in self._repository.list_topics():
-            t_clean = t.name.strip()
-            if (
-                t.lifecycle is TopicLifecycle.ACTIVE
-                and t_clean
-                and grouped_topics.get(t_clean)
-                and t_clean not in ordered_topic_names
-            ):
-                ordered_topic_names.append(t_clean)
-        canonical_clusters = sorted(
-            {
-                str(b.get("topic_cluster_zh") or "").strip()
-                for b in briefs_map.values()
-                if not b.get("is_short_noise")
-                and str(b.get("topic_cluster_zh") or "").strip()
-            },
-            key=lambda name: (-len(grouped_topics.get(name, ())), name),
-        )
-        for c_name in canonical_clusters:
-            if grouped_topics.get(c_name) and c_name not in ordered_topic_names:
-                ordered_topic_names.append(c_name)
 
         if clean_scope == "all":
             selected_briefs = [
@@ -14924,6 +15081,71 @@ class WorkspaceIntelligenceHub:
             allowed_titles_lower.add(
                 _safe_obsidian_title(raw_title or vid).strip().lower()
             )
+
+        all_grouped_topics = self._collect_topic_brief_entries()
+        if clean_scope != "all":
+            grouped_topics = {
+                t_name: scoped_entries
+                for t_name, entries in all_grouped_topics.items()
+                if (
+                    scoped_entries := [
+                        item
+                        for item in entries
+                        if str(item.get("video_id") or "").strip() in allowed_video_ids
+                    ]
+                )
+            }
+        else:
+            grouped_topics = all_grouped_topics
+
+        ordered_topic_names: list[str] = []
+        for t in self._repository.list_topics():
+            t_clean = t.name.strip()
+            if (
+                t.lifecycle is TopicLifecycle.ACTIVE
+                and t_clean
+                and grouped_topics.get(t_clean)
+                and t_clean not in ordered_topic_names
+            ):
+                ordered_topic_names.append(t_clean)
+        cluster_source = (
+            selected_briefs if clean_scope != "all" else briefs_map.values()
+        )
+        canonical_clusters = sorted(
+            {
+                str(b.get("topic_cluster_zh") or "").strip()
+                for b in cluster_source
+                if not b.get("is_short_noise")
+                and str(b.get("topic_cluster_zh") or "").strip()
+            },
+            key=lambda name: (-len(grouped_topics.get(name, ())), name),
+        )
+        for c_name in canonical_clusters:
+            if grouped_topics.get(c_name) and c_name not in ordered_topic_names:
+                ordered_topic_names.append(c_name)
+
+        disallowed_titles_lower: set[str] = set()
+        disallowed_topic_titles_lower: set[str] = set()
+        if clean_scope != "all":
+            for vid in set(videos_by_id) | set(briefs_map):
+                if vid in allowed_video_ids:
+                    continue
+                disallowed_titles_lower.add(vid.lower())
+                v_obj = videos_by_id.get(vid)
+                raw_t = (v_obj.title if v_obj is not None else "") or ""
+                if raw_t.strip():
+                    disallowed_titles_lower.add(raw_t.strip().lower())
+                disallowed_titles_lower.add(
+                    _safe_obsidian_title(raw_t or vid).strip().lower()
+                )
+            for t_name in all_grouped_topics:
+                if t_name in grouped_topics:
+                    continue
+                if t_name.strip():
+                    disallowed_topic_titles_lower.add(t_name.strip().lower())
+                disallowed_topic_titles_lower.add(
+                    _safe_obsidian_title(t_name).strip().lower()
+                )
 
         weekly_rows: list[dict[str, str]] = []
         qa_rows: list[dict[str, Any]] = []
@@ -14985,6 +15207,51 @@ class WorkspaceIntelligenceHub:
                         funnel_stats=w_funnel,
                         delta=w_delta,
                     )
+                    if clean_scope != "all":
+                        try:
+                            raw_picks = json.loads(str(wrow["must_watch_picks_json"]))
+                        except (ValueError, KeyError, IndexError):
+                            raw_picks = []
+                        if not isinstance(raw_picks, list) or not raw_picks:
+                            continue
+                        if not all(
+                            isinstance(p, Mapping)
+                            and str(p.get("video_id") or "").strip() in allowed_video_ids
+                            for p in raw_picks
+                        ):
+                            continue
+                        if clean_scope == "must_watch":
+                            raw_skimming = w_funnel.get("worth_skimming_count")
+                            if (
+                                isinstance(raw_skimming, (int, float))
+                                and not isinstance(raw_skimming, bool)
+                                and int(raw_skimming) > 0
+                            ):
+                                continue
+                        if any(
+                            not b.get("is_short_noise")
+                            and (
+                                not str(b.get("updated_at") or "").strip()
+                                or str(b.get("updated_at") or "").strip() <= w_created_at
+                            )
+                            and str(b.get("video_id") or "").strip() not in allowed_video_ids
+                            for b in briefs_map.values()
+                        ):
+                            continue
+                        has_disallowed_link = False
+                        for md_probe in (raw_md, synced_w_md):
+                            for raw_target in re.findall(r"\[\[([^\]]+)\]\]", md_probe):
+                                target_key = raw_target.split("|", 1)[0].split("#", 1)[0].strip().lower()
+                                if (
+                                    target_key in disallowed_titles_lower
+                                    or target_key in disallowed_topic_titles_lower
+                                ):
+                                    has_disallowed_link = True
+                                    break
+                            if has_disallowed_link:
+                                break
+                        if has_disallowed_link:
+                            continue
                     weekly_rows.append(
                         {
                             "brief_id": str(wrow["brief_id"]),

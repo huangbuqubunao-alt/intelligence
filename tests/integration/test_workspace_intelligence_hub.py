@@ -2055,9 +2055,9 @@ def test_round5_weekly_brief_freshness_and_obsidian_vault_zip_bundle(
     assert bundle_json["filename"].endswith(".zip")
     assert bundle_json["counts"]["videos"] == 1
     assert bundle_json["counts"]["video_notes"] == 1
-    assert bundle_json["counts"]["topics"] == 2
-    assert bundle_json["counts"]["topic_mocs"] == 2
-    assert bundle_json["counts"]["weekly_briefs"] >= 1
+    assert bundle_json["counts"]["topics"] == 1
+    assert bundle_json["counts"]["topic_mocs"] == 1
+    assert bundle_json["counts"]["weekly_briefs"] == 0
     assert bundle_json["counts"]["research_sessions"] == 0
 
     raw_zip = base64.b64decode(bundle_json["archive_base64"])
@@ -2067,17 +2067,22 @@ def test_round5_weekly_brief_freshness_and_obsidian_vault_zip_bundle(
         names = zf.namelist()
         assert all(not n.startswith("/") and ".." not in n for n in names)
         assert "00-AI情报知识库总览 Index.md" in names
+        assert not any(n.startswith("01-AI情报周报/") for n in names)
         assert not any(n.startswith("04-跨视频深度问答/") for n in names)
         moc_files = sorted(n for n in names if n.startswith("02-专题演化MOC/"))
         assert moc_files == [
             "02-专题演化MOC/AI Agent 与自动化架构.md",
-            "02-专题演化MOC/AI 产品机会与一人公司变现.md",
         ]
+        moc_md = zf.read("02-专题演化MOC/AI Agent 与自动化架构.md").decode("utf-8")
+        assert "[[Autonomous Security Verification]]" in moc_md
+        assert "Deterministic Agent Loops" not in moc_md
+        assert "Vertical AI Pricing Monetization Playbook" not in moc_md
         assert "03-视频深度笔记/Autonomous Security Verification.md" in names
         assert not any("Deterministic Agent Loops" in n for n in names if n.startswith("03-"))
         assert not any("Quick 30s Teaser" in n for n in names)
         index_md = zf.read("00-AI情报知识库总览 Index.md").decode("utf-8")
         assert "[[AI Agent 与自动化架构]]" in index_md
+        assert "AI 产品机会与一人公司变现" not in index_md
         assert "[[Autonomous Security Verification]]" in index_md
 
     # Binary .zip download via backup_download(scope=all) includes all 3 non-Short videos & 0 Shorts
@@ -2091,12 +2096,20 @@ def test_round5_weekly_brief_freshness_and_obsidian_vault_zip_bundle(
     assert secret_marker.encode("utf-8") not in dl_bytes
     with zipfile.ZipFile(io.BytesIO(dl_bytes), "r") as zf_all:
         assert zf_all.testzip() is None
-        video_notes = [n for n in zf_all.namelist() if n.startswith("03-视频深度笔记/")]
+        all_names = zf_all.namelist()
+        all_mocs = sorted(n for n in all_names if n.startswith("02-专题演化MOC/"))
+        assert all_mocs == [
+            "02-专题演化MOC/AI Agent 与自动化架构.md",
+            "02-专题演化MOC/AI 产品机会与一人公司变现.md",
+        ]
+        all_weeklies = [n for n in all_names if n.startswith("01-AI情报周报/")]
+        assert len(all_weeklies) >= 1
+        video_notes = [n for n in all_names if n.startswith("03-视频深度笔记/")]
         assert len(video_notes) == 3
         assert "03-视频深度笔记/Deterministic Agent Loops.md" in video_notes
         assert "03-视频深度笔记/Vertical AI Pricing Monetization Playbook.md" in video_notes
         assert "03-视频深度笔记/Autonomous Security Verification.md" in video_notes
-        qa_notes = [n for n in zf_all.namelist() if n.startswith("04-跨视频深度问答/")]
+        qa_notes = [n for n in all_names if n.startswith("04-跨视频深度问答/")]
         assert len(qa_notes) == 1
 
     # Invalid scope returns 422 VALIDATION_ERROR cleanly
