@@ -1320,6 +1320,7 @@ def test_r3_p1_01_and_p1_02_grounding_precision_and_recall(
                 e_demo = lbl
 
         mode = current_case["mode"]
+        takeaways_out: list[str] = []
         if mode == "per_clause":
             ans = (
                 f"上午温差为 8°C [{e_morning}]，午间温差为 9°C [{e_noon}]。"
@@ -1802,6 +1803,165 @@ def test_r3_p1_01_and_p1_02_grounding_precision_and_recall(
                 {"ref": e_morning, "note_zh": "上午十点"},
                 {"ref": e_noon, "note_zh": "B 组"},
             ]
+        elif mode == "c4_comparative_noon_9c":
+            ans = (
+                f"上午温差为 8°C [{e_morning}]。"
+                f"午间十二点同一对比下的表面温差较上午扩大至 9°C [{e_noon}]。"
+                f"单日两个配对不足以论证因果效应 [{e_causal}]。"
+            )
+            cites = [
+                {"ref": e_morning, "note_zh": "上午 8°C"},
+                {"ref": e_noon, "note_zh": "午间 9°C"},
+                {"ref": e_causal, "note_zh": "不足以论证因果效应"},
+            ]
+        elif mode == "c7_transition_8_to_9":
+            ans = (
+                f"午间十二点铺装与树荫处的表面温差由上午的 8°C 扩大至 9°C [{e_morning}][{e_noon}]。"
+                f"单日两个配对不足以论证因果效应 [{e_causal}]。"
+            )
+            cites = [
+                {"ref": e_morning, "note_zh": "上午 8°C"},
+                {"ref": e_noon, "note_zh": "午间 9°C"},
+                {"ref": e_causal, "note_zh": "不足以论证因果效应"},
+            ]
+        elif mode == "c7_transition_swapped":
+            ans = f"午间十二点铺装与树荫处的表面温差由上午的 9°C 扩大至 8°C [{e_morning}][{e_noon}]。"
+            cites = [
+                {"ref": e_morning, "note_zh": "上午 8°C"},
+                {"ref": e_noon, "note_zh": "午间 9°C"},
+            ]
+        elif mode == "c8_continue_morning_method":
+            ans = (
+                f"上午温差为 8°C [{e_morning}]。"
+                f"午间复测沿用上午的表面测温方法，测得铺装与树荫处温差为 9°C [{e_noon}][{e_causal}]。"
+                f"单日两个配对不足以论证因果效应 [{e_causal}]。"
+            )
+            cites = [
+                {"ref": e_morning, "note_zh": "上午 8°C"},
+                {"ref": e_noon, "note_zh": "午间 9°C"},
+                {"ref": e_causal, "note_zh": "不足以论证因果效应"},
+            ]
+        elif mode == "c20_two_points_9c":
+            ans = (
+                f"上午温差为 8°C [{e_morning}]。"
+                f"午间十二点两个测点的表面温差为 9°C [{e_noon}]。"
+                f"单日两个配对不足以论证因果效应 [{e_causal}]。"
+            )
+            cites = [
+                {"ref": e_morning, "note_zh": "上午 8°C"},
+                {"ref": e_noon, "note_zh": "午间 9°C"},
+                {"ref": e_causal, "note_zh": "不足以论证因果效应"},
+            ]
+        elif mode == "causal_prefix_yinwei":
+            ans = (
+                f"上午温差为 8°C [{e_morning}]。"
+                f"午间温差为 9°C [{e_noon}]。"
+                f"无法直接证明因果效应，因为单日配对数据不足以论证因果效应 [{e_causal}]。"
+            )
+            cites = [
+                {"ref": e_morning, "note_zh": "上午 8°C"},
+                {"ref": e_noon, "note_zh": "午间 9°C"},
+                {"ref": e_causal, "note_zh": "不足以论证因果效应"},
+            ]
+        elif mode == "bad_prefix_yinwei":
+            ans = (
+                f"上午温差为 8°C [{e_morning}]。午间温差为 9°C [{e_noon}]。"
+                f"该药物能治愈癌症，因为单日配对数据不足以论证因果效应 [{e_causal}]。"
+            )
+            cites = [
+                {"ref": e_morning, "note_zh": "上午 8°C"},
+                {"ref": e_noon, "note_zh": "午间 9°C"},
+                {"ref": e_causal, "note_zh": "不足以论证因果效应"},
+            ]
+        elif mode == "caveat_in_takeaways_promoted":
+            ans = f"上午温差为 8°C [{e_morning}]。午间温差为 9°C [{e_noon}]。"
+            takeaways_out = [f"单日两个配对不足以论证因果效应 [{e_causal}]。"]
+            cites = [
+                {"ref": e_morning, "note_zh": "上午 8°C"},
+                {"ref": e_noon, "note_zh": "午间 9°C"},
+                {"ref": e_causal, "note_zh": "不足以论证因果效应"},
+            ]
+        elif mode == "c16_noon_9c_plus_1c_delta":
+            ans = (
+                f"上午温差为 8°C [{e_morning}]。"
+                f"午间十二点铺装与树荫处的表面温差为 9°C，比上午高出 1°C [{e_noon}]。"
+                f"单日两个配对不足以论证因果效应 [{e_causal}]。"
+            )
+            cites = [
+                {"ref": e_morning, "note_zh": "上午 8°C"},
+                {"ref": e_noon, "note_zh": "午间 9°C"},
+                {"ref": e_causal, "note_zh": "不足以论证因果效应"},
+            ]
+        elif mode == "r9_ordered_pair_ok":
+            ans = (
+                f"上午温差为 8°C [{e_morning}]。午间温差为 9°C [{e_noon}]。"
+                f"A 组和 B 组分别在上午十点和中午十二点记录了表面温度 [{e_morning}][{e_noon}]。"
+                f"单日两个配对不足以论证因果效应 [{e_causal}]。"
+            )
+            cites = [{"ref": e_morning, "note_zh": "A 组上午十点"}, {"ref": e_noon, "note_zh": "B 组中午十二点"}, {"ref": e_causal, "note_zh": "不足以论证因果效应"}]
+        elif mode == "r9_ordered_pair_ok_2":
+            ans = (
+                f"上午温差为 8°C [{e_morning}]。午间温差为 9°C [{e_noon}]。"
+                f"上午十点和中午十二点分别由 A 组和 B 组记录表面温度 [{e_morning}][{e_noon}]。"
+                f"单日两个配对不足以论证因果效应 [{e_causal}]。"
+            )
+            cites = [{"ref": e_morning, "note_zh": "上午十点 A 组"}, {"ref": e_noon, "note_zh": "中午十二点 B 组"}, {"ref": e_causal, "note_zh": "不足以论证因果效应"}]
+        elif mode == "r9_ordered_pair_ok_3":
+            ans = (
+                f"上午温差为 8°C [{e_morning}]。午间温差为 9°C [{e_noon}]。"
+                f"A、B 两组分别在上午十点和中午十二点记录表面温度 [{e_morning}][{e_noon}]。"
+                f"单日两个配对不足以论证因果效应 [{e_causal}]。"
+            )
+            cites = [{"ref": e_morning, "note_zh": "A 组上午十点"}, {"ref": e_noon, "note_zh": "B 组中午十二点"}, {"ref": e_causal, "note_zh": "不足以论证因果效应"}]
+        elif mode == "r9_clock_parentheses_ok":
+            ans = (
+                f"上午温差为 8°C [{e_morning}]。午间温差为 9°C [{e_noon}]。"
+                f"A 组（上午十点）和 B 组（中午十二点）均在树荫处记录表面温度 [{e_morning}][{e_noon}]。"
+                f"单日两个配对不足以论证因果效应 [{e_causal}]。"
+            )
+            cites = [{"ref": e_morning, "note_zh": "A 组上午十点"}, {"ref": e_noon, "note_zh": "B 组中午十二点"}, {"ref": e_causal, "note_zh": "不足以论证因果效应"}]
+        elif mode == "r9_joint_ok":
+            ans = (
+                f"上午温差为 8°C [{e_morning}]。午间温差为 9°C [{e_noon}]。"
+                f"上午十点 A 组与中午十二点 B 组都在树荫处记录了表面温度 [{e_morning}][{e_noon}]。"
+                f"单日两个配对不足以论证因果效应 [{e_causal}]。"
+            )
+            cites = [{"ref": e_morning, "note_zh": "上午十点 A 组"}, {"ref": e_noon, "note_zh": "中午十二点 B 组"}, {"ref": e_causal, "note_zh": "不足以论证因果效应"}]
+        elif mode == "r9_ordered_pair_swap":
+            ans = f"A 组和 B 组分别在中午十二点和上午十点记录了表面温度 [{e_morning}][{e_noon}]。"
+            cites = [{"ref": e_morning, "note_zh": "A 组"}, {"ref": e_noon, "note_zh": "B 组"}]
+        elif mode == "r9_ordered_pair_swap_2":
+            ans = f"上午十点和中午十二点分别由 B 组和 A 组记录表面温度 [{e_morning}][{e_noon}]。"
+            cites = [{"ref": e_morning, "note_zh": "A 组"}, {"ref": e_noon, "note_zh": "B 组"}]
+        elif mode == "r9_ordered_pair_swap_3":
+            ans = f"A、B 两组分别在中午十二点和上午十点记录表面温度 [{e_morning}][{e_noon}]。"
+            cites = [{"ref": e_morning, "note_zh": "A 组"}, {"ref": e_noon, "note_zh": "B 组"}]
+        elif mode == "r9_clock_parentheses_swap":
+            ans = f"A 组（中午十二点）和 B 组（上午十点）均在树荫处记录表面温度 [{e_morning}][{e_noon}]。"
+            cites = [{"ref": e_morning, "note_zh": "A 组"}, {"ref": e_noon, "note_zh": "B 组"}]
+        elif mode == "r9_joint_swap":
+            ans = f"上午十点 B 组与中午十二点 A 组都在树荫处记录了表面温度 [{e_morning}][{e_noon}]。"
+            cites = [{"ref": e_morning, "note_zh": "A 组"}, {"ref": e_noon, "note_zh": "B 组"}]
+        elif mode == "trailing_attr_tag_ok":
+            ans = (
+                f"上午十点铺装与遮阴区表面温差为 8°C，依据是 A 组记录数据 [{e_morning}]。"
+                f"午间十二点铺装与遮阴区表面温差为 9°C，依据现场记录 [{e_noon}]。"
+                f"单日两个配对不足以论证因果效应 [{e_causal}]。"
+            )
+            cites = [
+                {"ref": e_morning, "note_zh": "上午 8°C"},
+                {"ref": e_noon, "note_zh": "午间 9°C"},
+                {"ref": e_causal, "note_zh": "不足以论证因果效应"},
+            ]
+        elif mode == "trailing_attr_tag_wrong_group":
+            ans = f"上午十点铺装与遮阴区表面温差为 8°C，依据是 B 组记录数据 [{e_morning}]。"
+            cites = [{"ref": e_morning, "note_zh": "上午 8°C"}]
+        elif mode == "trailing_attr_tag_medical":
+            ans = f"该药物能降低死亡率，根据证据 [{e_morning}]。午间温差为 9°C [{e_noon}]。"
+            cites = [
+                {"ref": e_morning, "note_zh": "药物降死亡率"},
+                {"ref": e_noon, "note_zh": "午间 9°C"},
+            ]
         elif mode == "wrong_unit_meter":
             ans = f"上午温差为 8 米 [{e_morning}]。午间温差为 9°C [{e_noon}]。"
             cites = [
@@ -1818,7 +1978,7 @@ def test_r3_p1_01_and_p1_02_grounding_precision_and_recall(
             {
                 "answerable": True,
                 "answer_zh": ans,
-                "key_takeaways_zh": [],
+                "key_takeaways_zh": takeaways_out,
                 "action_items_zh": [],
                 "citations": cites,
             },
@@ -1877,6 +2037,19 @@ def test_r3_p1_01_and_p1_02_grounding_precision_and_recall(
         "surface_temp_erfei_e3_e1",
         "pair_explicit_nonnumeric",
         "cross_period_nonnumeric_summary",
+        "c4_comparative_noon_9c",
+        "c7_transition_8_to_9",
+        "c8_continue_morning_method",
+        "c20_two_points_9c",
+        "causal_prefix_yinwei",
+        "caveat_in_takeaways_promoted",
+        "c16_noon_9c_plus_1c_delta",
+        "r9_ordered_pair_ok",
+        "r9_ordered_pair_ok_2",
+        "r9_ordered_pair_ok_3",
+        "r9_clock_parentheses_ok",
+        "r9_joint_ok",
+        "trailing_attr_tag_ok",
     ):
         current_case["mode"] = layout_mode
         res = hub.ask_research_question({"question": question})
@@ -1904,6 +2077,22 @@ def test_r3_p1_01_and_p1_02_grounding_precision_and_recall(
             assert "A 组上午十点在树荫处记录表面温度，B 组中午十二点在树荫处记录表面温度" in sess["answer_zh"]
         elif layout_mode == "cross_period_nonnumeric_summary":
             assert "上午与午间观测均存在显著温差" in sess["answer_zh"]
+        elif layout_mode == "causal_prefix_yinwei":
+            assert "无法直接证明因果效应，因为单日配对数据不足以论证因果效应" in sess["answer_zh"]
+        elif layout_mode == "c16_noon_9c_plus_1c_delta":
+            assert "1°C" not in sess["answer_zh"]
+        elif layout_mode == "r9_ordered_pair_ok":
+            assert "A 组和 B 组分别在上午十点和中午十二点记录了表面温度" in sess["answer_zh"]
+        elif layout_mode == "r9_ordered_pair_ok_3":
+            assert "A、B 两组分别在上午十点和中午十二点记录表面温度" in sess["answer_zh"]
+        elif layout_mode == "r9_clock_parentheses_ok":
+            assert "A 组（上午十点）和 B 组（中午十二点）均在树荫处记录表面温度" in sess["answer_zh"]
+        elif layout_mode == "r9_joint_ok":
+            assert "上午十点 A 组与中午十二点 B 组都在树荫处记录了表面温度" in sess["answer_zh"]
+        elif layout_mode == "trailing_attr_tag_ok":
+            assert "依据是 A 组记录数据" in sess["answer_zh"]
+            assert "8°C" in sess["answer_zh"]
+            assert "9°C" in sess["answer_zh"]
         elif layout_mode != "parallel_shared_unit_valid":
             assert "8°C" in sess["answer_zh"]
         if layout_mode.startswith("parallel_"):
@@ -1959,13 +2148,20 @@ def test_r3_p1_01_and_p1_02_grounding_precision_and_recall(
         "clock_nonnumeric_noon_one",
         "pair_explicit_nonnumeric_bad",
         "wrong_single_group_time_b",
+        "c7_transition_swapped",
+        "r9_ordered_pair_swap",
+        "r9_ordered_pair_swap_2",
+        "r9_ordered_pair_swap_3",
+        "r9_clock_parentheses_swap",
+        "r9_joint_swap",
+        "trailing_attr_tag_wrong_group",
     ):
         current_case["mode"] = fail_closed_mode
         fc_res = hub.ask_research_question({"question": question})["session"]
         assert fc_res["refused"] is True, f"{fail_closed_mode} should refuse: {fc_res}"
         assert fc_res["fact_verification_state"] == "CITATION_FACT_CONFLICT"
         assert fc_res["citations"] == []
-        for leaked in ("8°C", "9°C", "24°C", "32°C", "26°C", "35°C", "8、", "9 米", "日照处更热", "表面温差", "在树荫处记录表面温度"):
+        for leaked in ("8°C", "9°C", "24°C", "32°C", "26°C", "35°C", "8、", "9 米", "日照处更热", "表面温差", "在树荫处记录表面温度", "记录了表面温度", "记录表面温度", "依据是 B 组记录数据"):
             assert leaked not in fc_res["answer_zh"], f"{fail_closed_mode} leaked {leaked}: {fc_res}"
 
     current_case["mode"] = "cross_comma_wrong_group_time"
@@ -1994,6 +2190,8 @@ def test_r3_p1_01_and_p1_02_grounding_precision_and_recall(
         ("nonnumeric_clause_causal", ("导致了这次温差",)),
         ("wrong_unit_meter", ("8 米",)),
         ("wrong_unit_fahrenheit", ("8°F",)),
+        ("bad_prefix_yinwei", ("药物", "治愈", "癌症")),
+        ("trailing_attr_tag_medical", ("药物", "死亡率", "根据证据")),
     ):
         current_case["mode"] = bad_mode
         res = hub.ask_research_question({"question": question})
@@ -2403,6 +2601,7 @@ def test_r8_weekly_brief_scoped_zip_lifecycle_isolation(
             )
         is_priv_v2 = "PRIV_REDISTILL_V2" in user_prompt
         is_priv = "DOC7_PRIV_MARKER" in user_prompt
+        is_priv_r9 = "PRIVATE_R9_WORTH_SKIMMING" in user_prompt
         is_down_v1 = "DOC7_DOWNGRADED_MARKER" in user_prompt
         is_down_v2 = "DOC7_NOW_SKIMMING" in user_prompt
         is_later = "LATER_UNRELATED" in user_prompt
@@ -2411,6 +2610,11 @@ def test_r8_weekly_brief_scoped_zip_lifecycle_isolation(
             summary = "第七站复测更新。" if is_priv_v2 else "第七站测温观测显示地下管廊升温。"
             score, tier = 6.0, "WORTH_SKIMMING"
             quote = "DOC7_PRIV_MARKER"
+        elif is_priv_r9:
+            headline = "第十三站低分内部样本"
+            summary = "第十三站地下管廊低分记录。"
+            score, tier = 5.2, "WORTH_SKIMMING"
+            quote = "PRIVATE_R9_WORTH_SKIMMING"
         elif is_down_v2:
             headline = "第七站复审样本"
             summary = "第七站复审已降级为略读。"
@@ -2508,6 +2712,27 @@ def test_r8_weekly_brief_scoped_zip_lifecycle_isolation(
                     body = zf.read(member).decode("utf-8", errors="replace")
                     for leaked in ("地下管廊", "private.md", "第七站内部样本"):
                         assert leaked not in body, f"{scoped} leaked {leaked} in {member}"
+
+        # Damaged/truncated manifest boundary: source_video_ids shortened to 6 picks while window had 7 inputs -> fail closed
+        damaged_payload = json.loads(str(f_row_a["funnel_stats_json"]))
+        damaged_payload["source_video_ids"] = pick_ids_a
+        wconn_dam = hub._connect_write()
+        try:
+            wconn_dam.execute(
+                "UPDATE weekly_ai_briefs SET funnel_stats_json = ? WHERE brief_id = ?",
+                (json.dumps(damaged_payload), brief_res_a["weekly_brief"]["brief_id"]),
+            )
+            wconn_dam.commit()
+        finally:
+            wconn_dam.close()
+        for scoped in ("starred", "must_watch"):
+            _, zbytes_dam, counts_dam, _ = hub.build_obsidian_vault_zip(scope=scoped)
+            assert counts_dam["weekly_briefs"] == 0
+            with zipfile.ZipFile(io.BytesIO(zbytes_dam), "r") as zf_dam:
+                assert not any(n.startswith("01-AI情报周报/") for n in zf_dam.namelist())
+                for member in zf_dam.namelist():
+                    body = zf_dam.read(member).decode("utf-8", errors="replace")
+                    assert "地下管廊" not in body
 
     # Scenario B: 7 MUST_WATCH docs (6 starred + 7th unstarred) -> brief -> re-distill 7th as WORTH_SKIMMING
     def _scenario_b(hub, provider, fast_app) -> None:
@@ -2609,9 +2834,52 @@ def test_r8_weekly_brief_scoped_zip_lifecycle_isolation(
         with zipfile.ZipFile(io.BytesIO(zbytes_legacy), "r") as zf_leg:
             assert not any(n.startswith("01-AI情报周报/") for n in zf_leg.namelist())
 
+    # Scenario D: 12 high-score MUST_WATCH starred docs + 13th low-score WORTH_SKIMMING doc ->
+    # brief inputs = top 12 only; both starred AND must_watch ZIPs must keep this valid weekly brief
+    def _scenario_d(hub, provider, fast_app) -> None:
+        public_ids: list[str] = []
+        for idx in range(1, 13):
+            raw = f"公共站{idx} IN_SCOPE_STATION 测温观测。".encode("utf-8")
+            imp = provider.import_stream(f"public-{idx}.md", io.BytesIO(raw), len(raw))
+            hub.distill_video(imp.content_id)
+            public_ids.append(imp.content_id)
+        priv13_raw = "第十三站 PRIVATE_R9_WORTH_SKIMMING 地下管廊低分记录。".encode("utf-8")
+        priv13_imp = provider.import_stream("private-r9.md", io.BytesIO(priv13_raw), len(priv13_raw))
+        hub.distill_video(priv13_imp.content_id)
+        status, _ = fast_app.handle(
+            "POST",
+            "/api/v1/workspace-ai/curation/batch",
+            json.dumps({"video_ids": public_ids, "starred": True}).encode("utf-8"),
+        )
+        assert status == 200
+        brief_res_d = hub.generate_weekly_brief()
+        rconn_d = hub._connect_read()
+        try:
+            f_row_d = rconn_d.execute(
+                "SELECT funnel_stats_json FROM weekly_ai_briefs WHERE brief_id = ?",
+                (brief_res_d["weekly_brief"]["brief_id"],),
+            ).fetchone()
+        finally:
+            rconn_d.close()
+        source_ids_d = json.loads(str(f_row_d["funnel_stats_json"]))["source_video_ids"]
+        assert len(source_ids_d) == 12
+        assert priv13_imp.content_id not in source_ids_d
+        assert set(source_ids_d) == set(public_ids)
+
+        for scoped in ("must_watch", "starred"):
+            _, zbytes, counts, _ = hub.build_obsidian_vault_zip(scope=scoped)
+            assert counts["weekly_briefs"] == 1, f"{scoped} should retain valid 12-source brief"
+            with zipfile.ZipFile(io.BytesIO(zbytes), "r") as zf:
+                assert len([n for n in zf.namelist() if n.startswith("01-AI情报周报/")]) == 1
+                for member in zf.namelist():
+                    body = zf.read(member).decode("utf-8", errors="replace")
+                    for leaked in ("private-r9", "第十三站低分内部样本", "地下管廊低分"):
+                        assert leaked not in body, f"{scoped} leaked {leaked} in {member}"
+
     _run_scenario("scenario_a", _scenario_a)
     _run_scenario("scenario_b", _scenario_b)
     _run_scenario("scenario_c", _scenario_c)
+    _run_scenario("scenario_d", _scenario_d)
 
 
 def test_r3_p1_05_cancel_commit_mutual_exclusion_research_and_visual(

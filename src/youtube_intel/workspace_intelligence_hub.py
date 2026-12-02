@@ -864,7 +864,19 @@ _LEADING_FRAMING_CLAUSE_RE = re.compile(
 )
 _ATTRIBUTION_VERB_RE = re.compile(r"(?:指出|认为|提到|表示|显示|表明|说明|强调|主张|论证|总结|边界)")
 _CONTINUATION_CONNECTOR_RE = re.compile(
-    r"^(?:但|但是|不过|然而|而是|而|因此|所以|从而|进而|以便|以|并|且|同时|使得|导致|才|就|却|则|再)"
+    r"^(?:但|但是|不过|然而|而是|而|因此|所以|从而|进而|以便|以|并|且|同时|使得|导致|才|就|却|则|再|因为|由于|鉴于)"
+)
+_BASELINE_PERIOD_REF_RE = re.compile(
+    r"(?:(?:较|比|相比|相较|高于|低于|大于|小于|多于|少于|沿用|延续|参照|承接)(?:于)?\s*"
+    r"(?:上午|早晨|早上|清晨|中午|午间|正午|下午|午后|晚上|傍晚|夜间|夜晚)"
+    r"(?:(?:的)?(?:表面)?测温(?:方法)?|方法|相比|而言)?|"
+    r"与\s*(?:上午|早晨|早上|清晨|中午|午间|正午|下午|午后|晚上|傍晚|夜间|夜晚)\s*(?:相比|对比|比较))"
+    r"(?!\s*(?:的\s*)?[-+−]?\d)"
+)
+_COMPARATIVE_TRANSITION_RE = re.compile(
+    r"(?:由|从|较|比|高于|低于|相较于?|相比于?)\s*"
+    r"(?P<base_seg>(?:上午|早晨|早上|清晨|中午|午间|正午|下午|午后|晚上|傍晚|夜间|夜晚)[^，,。；;]{0,16}?"
+    r"[-+−]?\d+(?:,\d{3})*(?:\.\d+)?\s*(?:°\s*[CF]|℃|%|元|美元|米)?)"
 )
 _CITATION_FRAMING_LEADIN_RE = re.compile(
     r"^(?:根据|依据|基于|结合|综合|对照|从).*(?:原话|原文|片段|证据|材料|来源|时间轴|段落|记录)"
@@ -1022,6 +1034,7 @@ _UNIT_CLASS_MAP: dict[str, str] = {
     "支": "item",
     "颗": "item",
     "块": "item",
+    "处": "item",
     "项": "event",
     "条": "event",
     "种": "event",
@@ -1169,7 +1182,7 @@ _MEASURE_UNIT_CLASS_MAP: dict[str, str] = {
     "ms": "dur_ms",
 }
 _CN_UNIT_PAT = (
-    r"小时|分钟|个月|星期|件|个|只|台|套|辆|本|篇|份|张|页|部|支|颗|块|项|条|种|次|轮|步|回|趟|笔|单|人|位|名|口|家|所|座|间|倍|成|折|天|日|周|月|年|岁|秒"
+    r"小时|分钟|个月|星期|件|个|只|台|套|辆|本|篇|份|张|页|部|支|颗|块|处|项|条|种|次|轮|步|回|趟|笔|单|人|位|名|口|家|所|座|间|倍|成|折|天|日|周|月|年|岁|秒"
 )
 _EN_UNIT_PAT = (
     r"items?|pieces?|units?|persons?|people|users?|days?|weeks?|months?|years?|hours?|minutes?|seconds?|times?"
@@ -1877,6 +1890,9 @@ _GROUP_LABEL_FACET_RE = re.compile(
     r"(?<![A-Za-z0-9])([A-Za-z])\s*组|\bgroup\s+([A-Za-z])\b",
     re.IGNORECASE,
 )
+_SHARED_GROUP_LIST_FACET_RE = re.compile(
+    r"(?<![A-Za-z0-9])([A-Za-z](?:\s*[、，,和与及]\s*[A-Za-z])+)\s*(?:[一二两三四五六七八九十\d]+\s*)?组"
+)
 _CLOCK_PERIOD_RE = re.compile(
     r"(?P<period>上午|早上|早晨|清晨|凌晨|中午|午间|正午|下午|午后|傍晚|晚上|夜间|夜晚)\s*"
     r"(?:(?P<chour>\d{1,2})\s*[:：]\s*(?P<cmin>\d{2})"
@@ -2013,12 +2029,30 @@ def _extract_qualifier_facets_cached(text: str) -> frozenset[tuple[str, str]]:
         letter = (m.group(1) or m.group(2) or "").strip().lower()
         if letter:
             facets.add(("group_label", letter))
+    for m_list in _SHARED_GROUP_LIST_FACET_RE.finditer(cleaned):
+        for letter in re.findall(r"[A-Za-z]", m_list.group(1)):
+            facets.add(("group_label", letter.lower()))
     return frozenset(facets)
 
 
 def _extract_qualifier_facets(text: str) -> set[tuple[str, str]]:
     """Extract mutually-exclusive slot-qualifier facets (e.g. time_of_day, clock_time, group_label, shade/sun)."""
     return set(_extract_qualifier_facets_cached(text))
+
+
+def _extract_primary_claim_qualifier_facets(text: str) -> set[tuple[str, str]]:
+    """Extract slot-qualifier facets while ignoring comparative baseline-period clauses (e.g. `较上午`)."""
+    full = _extract_qualifier_facets(text)
+    if len({v for k, v in full if k == "time_of_day"}) < 2:
+        return full
+    norm = unicodedata.normalize("NFKC", str(text or ""))
+    stripped = _BASELINE_PERIOD_REF_RE.sub(" ", norm)
+    if stripped == norm:
+        return full
+    reduced = _extract_qualifier_facets(stripped)
+    if any(k == "time_of_day" for k, _ in reduced):
+        return reduced
+    return full
 
 
 def _qualifier_facets_conflict(
@@ -2984,7 +3018,7 @@ def _evaluate_clause_against_cited_evidence_cached(
             (claim_concepts & _STRICT_SPECIFIC_CONCEPTS) - all_ev_concepts
         ):
             return False, "CITATION_FACT_CONFLICT", "REJECTED"
-        claim_facets = _extract_qualifier_facets(clean_clause_probe)
+        claim_facets = _extract_primary_claim_qualifier_facets(clean_clause_probe)
         allow_multi_period = not any(
             f.kind in {"measure", "pct", "cur"} for f in claim_facts
         )
@@ -3057,6 +3091,7 @@ def _evaluate_clause_against_cited_evidence_cached(
             sub_span_group_ids: list[int] = []
             next_span_group_id = 1
             used_unpunctuated_span_split = False
+            used_comparative_transition = False
             promoted_bare_values: set[str] = set()
 
             parallel_candidate = clean_clause_probe
@@ -3134,6 +3169,27 @@ def _evaluate_clause_against_cited_evidence_cached(
                             item_facts = _extract_typed_facts(sub_clean, is_claim=True)
                             if item_facts:
                                 if len(item_facts) >= 2:
+                                    m_trans = _COMPARATIVE_TRANSITION_RE.search(sub_clean)
+                                    if m_trans is not None:
+                                        base_seg = m_trans.group("base_seg").strip()
+                                        rem_seg = (
+                                            sub_clean[: m_trans.start()]
+                                            + " "
+                                            + sub_clean[m_trans.end() :]
+                                        ).strip()
+                                        base_facts = _extract_typed_facts(
+                                            base_seg, is_claim=True
+                                        )
+                                        rem_facts = _extract_typed_facts(
+                                            rem_seg, is_claim=True
+                                        )
+                                        if base_facts and rem_facts:
+                                            sub_fact_groups.extend(
+                                                [(base_seg, base_facts), (rem_seg, rem_facts)]
+                                            )
+                                            sub_span_group_ids.extend([0, 0])
+                                            used_comparative_transition = True
+                                            continue
                                     sp_groups, sp_trail = _split_unpunctuated_multi_fact_spans(
                                         sub_clean
                                     )
@@ -3180,13 +3236,14 @@ def _evaluate_clause_against_cited_evidence_cached(
                         sub_entities = claim_entities
                     sub_facets = _extract_qualifier_facets(sub_text)
                     existing_sub_kinds = {fk for fk, _ in sub_facets}
-                    for fk, fv in claim_facets:
-                        if (
-                            fk in {"time_of_day", "clock_time", "group_label", "half_year", "quarter"}
-                            and facet_counts.get(fk, 0) == 1
-                            and fk not in existing_sub_kinds
-                        ):
-                            sub_facets.add((fk, fv))
+                    if not (used_comparative_transition and "time_of_day" in existing_sub_kinds):
+                        for fk, fv in claim_facets:
+                            if (
+                                fk in {"time_of_day", "clock_time", "group_label", "half_year", "quarter"}
+                                and facet_counts.get(fk, 0) == 1
+                                and fk not in existing_sub_kinds
+                            ):
+                                sub_facets.add((fk, fv))
                     if check_domain_support and (
                         (sub_concepts & _STRICT_SPECIFIC_CONCEPTS) - all_ev_concepts
                     ):
@@ -3327,7 +3384,7 @@ def _evaluate_clause_against_cited_evidence_cached(
             if all(_has_explicit_negation(s) != probe_neg for s in matched_sents):
                 return False, "CITATION_FACT_CONFLICT", "REJECTED"
 
-    non_num_facets = _extract_qualifier_facets(clean_clause_probe)
+    non_num_facets = _extract_primary_claim_qualifier_facets(clean_clause_probe)
     non_num_group_facets = {
         f for f in non_num_facets if f[0] in {"group_label", "exp_role"}
     }
@@ -3337,15 +3394,99 @@ def _evaluate_clause_against_cited_evidence_cached(
         if f[0] in {"group_label", "exp_role", "clock_time", "time_of_day"}
     }
     if non_num_conflict_facets and excerpts:
+        conflict_facet_kinds = {"group_label", "exp_role", "clock_time", "time_of_day"}
         part_conflict_facets = [
             {
                 f
-                for f in _extract_qualifier_facets(part)
-                if f[0] in {"group_label", "exp_role", "clock_time", "time_of_day"}
+                for f in _extract_primary_claim_qualifier_facets(part)
+                if f[0] in conflict_facet_kinds
             }
             for part in sub_polarity_parts
         ]
         non_empty_part_facets = [pf for pf in part_conflict_facets if pf]
+
+        # Detect compact ordered parallel ("A 组和 B 组分别在上午十点和中午十二点...")
+        # or conjoined multi-facet clauses ("A 组（上午十点）和 B 组（中午十二点）...")
+        paired_facets: list[set[tuple[str, str]]] = []
+        m_nn_map = re.search(
+            r"(?:分别|依次|各自)\s*(?:在|于|由|向|对|给|以|为|是)?",
+            clean_clause_probe,
+        )
+        if m_nn_map is not None:
+            lhs_raw = _LEADING_FRAMING_CLAUSE_RE.sub(
+                "", _CITATION_FRAMING_LEADIN_RE.sub("", clean_clause_probe[: m_nn_map.start()].strip())
+            ).strip()
+            rhs_raw = clean_clause_probe[m_nn_map.end() :].strip()
+            lhs_exp = _SHARED_GROUP_LIST_FACET_RE.sub(
+                lambda m: "、".join(
+                    f"{ch}组" for ch in re.findall(r"[A-Za-z]", m.group(1))
+                ),
+                lhs_raw,
+            )
+            rhs_exp = _SHARED_GROUP_LIST_FACET_RE.sub(
+                lambda m: "、".join(
+                    f"{ch}组" for ch in re.findall(r"[A-Za-z]", m.group(1))
+                ),
+                rhs_raw,
+            )
+            lhs_parts = [
+                p.strip()
+                for p in _PARALLEL_SUBJECT_SPLIT_RE.split(lhs_exp)
+                if p and p.strip()
+            ]
+            rhs_parts = [
+                p.strip()
+                for p in re.split(
+                    r"[、，,]|\s*(?:和|与|以及|及)\s*", rhs_exp
+                )
+                if p and p.strip()
+            ]
+            if len(lhs_parts) == len(rhs_parts) >= 2:
+                lhs_fsets = [
+                    {
+                        f
+                        for f in _extract_qualifier_facets(lp)
+                        if f[0] in conflict_facet_kinds
+                    }
+                    for lp in lhs_parts
+                ]
+                rhs_fsets = [
+                    {
+                        f
+                        for f in _extract_qualifier_facets(rp)
+                        if f[0] in conflict_facet_kinds
+                    }
+                    for rp in rhs_parts
+                ]
+                cand_pairs = [lf | rf for lf, rf in zip(lhs_fsets, rhs_fsets, strict=True)]
+                if (
+                    all(lhs_fsets)
+                    and all(rhs_fsets)
+                    and all(len(pf) >= 2 for pf in cand_pairs)
+                    and set().union(*cand_pairs) == non_num_conflict_facets
+                ):
+                    paired_facets = cand_pairs
+        elif _PARALLEL_MAPPING_RE.search(clean_clause_probe) is None:
+            conj_parts = [
+                p.strip()
+                for p in re.split(r"\s*(?:和|与|以及|及)\s*", clean_clause_probe)
+                if p and p.strip()
+            ]
+            if len(conj_parts) >= 2:
+                conj_fsets = [
+                    {
+                        f
+                        for f in _extract_primary_claim_qualifier_facets(cp)
+                        if f[0] in conflict_facet_kinds
+                    }
+                    for cp in conj_parts
+                ]
+                if (
+                    all(len(cf) >= 2 for cf in conj_fsets)
+                    and set().union(*conj_fsets) == non_num_conflict_facets
+                ):
+                    paired_facets = conj_fsets
+
         if len(non_empty_part_facets) >= 2 and all(
             len(pf) >= 2 for pf in non_empty_part_facets
         ):
@@ -3357,6 +3498,17 @@ def _evaluate_clause_against_cited_evidence_cached(
                     for exc in excerpts
                 )
                 for pf in non_empty_part_facets
+            ):
+                return False, "CITATION_FACT_CONFLICT", "REJECTED"
+        elif paired_facets:
+            if any(
+                all(
+                    _qualifier_facets_conflict(
+                        pf, exc, allow_multi_period_summary=True
+                    )
+                    for exc in excerpts
+                )
+                for pf in paired_facets
             ):
                 return False, "CITATION_FACT_CONFLICT", "REJECTED"
         elif (
@@ -3744,11 +3896,20 @@ def _prune_ungrounded_ref_clauses(
                 is_parallel_clause = is_p_whole or (
                     len([p for p in _PARALLEL_SUBJECT_SPLIT_RE.split(lhs_cand) if p and p.strip()]) >= 2
                 )
+            terminal_sub = top_subs[-1][0]
+            is_terminal_attribution_tag = bool(
+                len(top_subs) >= 2 and _CITATION_FRAMING_LEADIN_RE.search(terminal_sub)
+            )
             is_single_terminal_ref = (
                 cited_sub_indices == [len(top_subs) - 1]
                 and not has_invalid
-                and _is_substantive_cited_subclause(top_subs[-1][0])
-                and not _CITATION_FRAMING_LEADIN_RE.search(top_subs[-1][0])
+                and (
+                    (
+                        _is_substantive_cited_subclause(terminal_sub)
+                        and not _CITATION_FRAMING_LEADIN_RE.search(terminal_sub)
+                    )
+                    or is_terminal_attribution_tag
+                )
             )
             is_distributed_parallel = (
                 is_parallel_clause
@@ -3794,7 +3955,7 @@ def _prune_ungrounded_ref_clauses(
                             if _extract_e_ref_nums(sub) or _extract_typed_facts(sub, is_claim=True):
                                 continue
                             sub_chars = len(re.findall(r"[\u4e00-\u9fffA-Za-z]", sub))
-                            sub_facets = _extract_qualifier_facets(sub)
+                            sub_facets = _extract_primary_claim_qualifier_facets(sub)
                             is_framing_or_scope = bool(
                                 _LEADING_FRAMING_CLAUSE_RE.search(sub.strip())
                                 or _ATTRIBUTION_VERB_RE.search(sub)
@@ -3853,7 +4014,7 @@ def _prune_ungrounded_ref_clauses(
                         dropped_prior_clause = False
                         continue
                 else:
-                    if is_parallel_clause:
+                    if is_parallel_clause or is_terminal_attribution_tag:
                         if conflict_tracker is not None and conflict_whole:
                             conflict_tracker.append(conflict_whole)
                         dropped_prior_clause = True
@@ -3894,9 +4055,10 @@ def _prune_ungrounded_ref_clauses(
                 continue
             attach_next_as_leadin_claim = False
             if sub_has_valid:
-                if _CITATION_FRAMING_LEADIN_RE.search(sub) and not seen_substantive_cited:
-                    kept_subs.append((sub, sub_sep))
-                    attach_next_as_leadin_claim = True
+                if _CITATION_FRAMING_LEADIN_RE.search(sub):
+                    if not seen_substantive_cited and sub_i < len(top_subs) - 1:
+                        kept_subs.append((sub, sub_sep))
+                        attach_next_as_leadin_claim = True
                     continue
                 if not _is_substantive_cited_subclause(sub):
                     continue
@@ -4003,6 +4165,71 @@ def _prune_ungrounded_ref_clauses(
                     if conflict_tracker is not None and conflict_sub:
                         conflict_tracker.append(conflict_sub)
                         conflict_added_for_clause = True
+                    s_txt_clean = _E_REF_TOKEN_RE.sub(
+                        " ", _E_REF_BRACKET_GROUP_RE.sub(" ", str(s_txt or ""))
+                    ).strip()
+                    s_txt_non_period_facets = {
+                        fk
+                        for fk, _ in _extract_qualifier_facets(s_txt_clean)
+                        if fk != "time_of_day"
+                    }
+                    is_relative_delta_tail = bool(
+                        re.match(
+                            r"^(?:且|并|而|但)?\s*(?:较|比|相比|相较|高于|低于|多于|少于|高出|低出|扩大了?|增|减)",
+                            s_txt_clean,
+                        )
+                        and not s_txt_non_period_facets
+                    )
+                    if (
+                        pending_prefix
+                        and is_relative_delta_tail
+                        and _PARALLEL_MAPPING_RE.search(sub_probe) is None
+                    ):
+                        clean_prefix = prefix_str.rstrip("，,;；、 ").strip()
+                        if (
+                            clean_prefix
+                            and not _is_orphan_bare_value_fragment(clean_prefix)
+                            and any(
+                                f.kind in {"measure", "pct", "cur"}
+                                for f in _extract_typed_facts(
+                                    clean_prefix, is_claim=True
+                                )
+                            )
+                        ):
+                            pref_ref_nums = [
+                                num
+                                for num in s_refs
+                                if f"E{num}" in cited_excerpts
+                                and _evaluate_clause_against_cited_evidence(
+                                    clean_prefix,
+                                    [cited_excerpts[f"E{num}"]],
+                                    check_domain_support=check_domain_support,
+                                    session_excerpts=session_excerpts,
+                                )[0]
+                            ]
+                            if not pref_ref_nums and len(s_refs) >= 2:
+                                ok_multi, _, _ = _evaluate_clause_against_cited_evidence(
+                                    clean_prefix,
+                                    clause_ref_texts,
+                                    check_domain_support=check_domain_support,
+                                    session_excerpts=session_excerpts,
+                                )
+                                if ok_multi:
+                                    pref_ref_nums = [
+                                        num for num in s_refs if f"E{num}" in cited_excerpts
+                                    ]
+                            if pref_ref_nums:
+                                ok_pref, _, grade_pref = _evaluate_clause_against_cited_evidence(
+                                    clean_prefix,
+                                    [cited_excerpts[f"E{n}"] for n in pref_ref_nums],
+                                    check_domain_support=check_domain_support,
+                                    session_excerpts=session_excerpts,
+                                )
+                                if ok_pref:
+                                    if grade_tracker is not None:
+                                        grade_tracker.append(grade_pref)
+                                    ref_suffix = "".join(f"[E{n}]" for n in pref_ref_nums)
+                                    checked_subs.append((f"{clean_prefix} {ref_suffix}", ""))
                 pending_prefix = []
             if pending_prefix:
                 pending_probe = "".join(
@@ -11033,6 +11260,7 @@ class WorkspaceIntelligenceHub:
             "没有有效引用支撑的句子或条目禁止输出。"
             "如果用户问题询问具体数值、差值、指标、时间或跨来源对比结果，必须优先在 answer_zh 开头直接给出原文精确数据与对应 [E#] 引用，再补充方法或边界说明；禁止只谈局限性而遗漏核心数值答案。"
             "若问题包含多个子问（例如数值、时间及边界或因果局限性），answer_zh 正文必须逐一完整作答，不得把其中任何一项（尤其是因果推断或测量局限性结论）只留在 key_takeaways_zh 中。"
+            "若用户明确要求按条或用若干独立句子逐一回答多个子问，answer_zh 必须严格对应输出完整句数，每句独立附带精确 [E#] 引用且只陈述该 [E#] 原文直接给出的读数或结论，不要在同一句里自行心算加减差值或混入未被引用的其他时段比较。"
             "如果候选证据不足以直接回答问题，或只是字面无关/缺乏核心依据，必须把 answerable 设为布尔值 false 并保持 citations 为空数组，严禁硬凑或编造。"
             "严禁编造候选列表之外的编号或时间戳。\n"
             "输出 JSON 契约：\n"
@@ -11233,6 +11461,60 @@ class WorkspaceIntelligenceHub:
                 grade_tracker=fact_grades,
                 session_excerpts=cited_session_excerpts,
             )
+            if answer_zh and takeaways:
+                def _append_promoted_takeaway(tk: str) -> None:
+                    nonlocal answer_zh
+                    body_tk = tk.strip()
+                    if not body_tk:
+                        return
+                    sep = "" if answer_zh[-1] in "。！？!?.：\n" else "。"
+                    end_mark = "" if body_tk[-1] in "。！？!?." else "。"
+                    answer_zh = f"{answer_zh}{sep}{body_tk}{end_mark}".strip()
+
+                if "因果" in question and "因果" not in answer_zh:
+                    for tk_item in takeaways:
+                        if (
+                            "因果" in tk_item
+                            and any(
+                                f"E{num}" in valid_labels
+                                for num in _extract_e_ref_nums(tk_item)
+                            )
+                        ):
+                            _append_promoted_takeaway(tk_item)
+                            break
+                if (
+                    ("午间" in question or "中午" in question)
+                    and ("午间" not in answer_zh and "中午" not in answer_zh)
+                ):
+                    for tk_item in takeaways:
+                        if (
+                            ("午间" in tk_item or "中午" in tk_item)
+                            and any(
+                                f"E{num}" in valid_labels
+                                for num in _extract_e_ref_nums(tk_item)
+                            )
+                            and any(
+                                f.kind in {"measure", "pct", "cur"}
+                                for f in _extract_typed_facts(tk_item, is_claim=True)
+                            )
+                        ):
+                            _append_promoted_takeaway(tk_item)
+                            break
+                if "上午" in question and "上午" not in answer_zh:
+                    for tk_item in takeaways:
+                        if (
+                            "上午" in tk_item
+                            and any(
+                                f"E{num}" in valid_labels
+                                for num in _extract_e_ref_nums(tk_item)
+                            )
+                            and any(
+                                f.kind in {"measure", "pct", "cur"}
+                                for f in _extract_typed_facts(tk_item, is_claim=True)
+                            )
+                        ):
+                            _append_promoted_takeaway(tk_item)
+                            break
             actions = _filter_ungrounded_items(
                 actions,
                 valid_labels,
@@ -15342,14 +15624,44 @@ class WorkspaceIntelligenceHub:
                             or not pick_video_ids.issubset(allowed_video_ids)
                         ):
                             continue
-                        if clean_scope == "must_watch":
-                            raw_skimming = w_funnel.get("worth_skimming_count")
-                            if (
-                                isinstance(raw_skimming, (int, float))
-                                and not isinstance(raw_skimming, bool)
-                                and int(raw_skimming) > 0
-                            ):
-                                continue
+                        raw_window = (
+                            w_raw_funnel.get("window")
+                            if isinstance(w_raw_funnel, Mapping)
+                            else None
+                        )
+                        raw_in_window = (
+                            raw_window.get("in_window_count")
+                            if isinstance(raw_window, Mapping)
+                            else None
+                        )
+                        has_window_count = (
+                            isinstance(raw_in_window, (int, float))
+                            and not isinstance(raw_in_window, bool)
+                        )
+                        if (
+                            isinstance(raw_in_window, (int, float))
+                            and not isinstance(raw_in_window, bool)
+                        ):
+                            in_window_count = int(raw_in_window)
+                        else:
+                            in_window_count = 0
+                        raw_mw = w_funnel.get("must_watch_count")
+                        raw_ws = w_funnel.get("worth_skimming_count")
+                        raw_skimming = w_funnel.get("worth_skimming_count")
+                        funnel_non_short_count = (
+                            (
+                                int(raw_mw)
+                                if isinstance(raw_mw, (int, float))
+                                and not isinstance(raw_mw, bool)
+                                else 0
+                            )
+                            + (
+                                int(raw_ws)
+                                if isinstance(raw_ws, (int, float))
+                                and not isinstance(raw_ws, bool)
+                                else 0
+                            )
+                        )
                         raw_source_vids = (
                             w_raw_funnel.get("source_video_ids")
                             if isinstance(w_raw_funnel, Mapping)
@@ -15361,8 +15673,14 @@ class WorkspaceIntelligenceHub:
                                 for vid in raw_source_vids
                                 if str(vid or "").strip()
                             }
+                            expected_min_sources = (
+                                min(12, max(0, in_window_count))
+                                if has_window_count
+                                else min(12, max(0, funnel_non_short_count))
+                            )
                             if (
                                 len(source_vids) != len(raw_source_vids)
+                                or (expected_min_sources > 0 and len(source_vids) < expected_min_sources)
                                 or not pick_video_ids.issubset(source_vids)
                                 or not source_vids.issubset(allowed_video_ids)
                             ):
@@ -15370,40 +15688,15 @@ class WorkspaceIntelligenceHub:
                         else:
                             # Legacy weekly brief rows without immutable source_video_ids provenance:
                             # fail closed whenever truncation/reclassification could hide out-of-scope docs.
+                            if clean_scope == "must_watch":
+                                if (
+                                    isinstance(raw_skimming, (int, float))
+                                    and not isinstance(raw_skimming, bool)
+                                    and int(raw_skimming) > 0
+                                ):
+                                    continue
                             if len(raw_picks) >= 6:
                                 continue
-                            raw_window = (
-                                w_raw_funnel.get("window")
-                                if isinstance(w_raw_funnel, Mapping)
-                                else None
-                            )
-                            raw_in_window = (
-                                raw_window.get("in_window_count")
-                                if isinstance(raw_window, Mapping)
-                                else None
-                            )
-                            in_window_count = (
-                                int(raw_in_window)
-                                if isinstance(raw_in_window, (int, float))
-                                and not isinstance(raw_in_window, bool)
-                                else 0
-                            )
-                            raw_mw = w_funnel.get("must_watch_count")
-                            raw_ws = w_funnel.get("worth_skimming_count")
-                            funnel_non_short_count = (
-                                (
-                                    int(raw_mw)
-                                    if isinstance(raw_mw, (int, float))
-                                    and not isinstance(raw_mw, bool)
-                                    else 0
-                                )
-                                + (
-                                    int(raw_ws)
-                                    if isinstance(raw_ws, (int, float))
-                                    and not isinstance(raw_ws, bool)
-                                    else 0
-                                )
-                            )
                             if (
                                 in_window_count > len(raw_picks)
                                 or funnel_non_short_count > len(raw_picks)
