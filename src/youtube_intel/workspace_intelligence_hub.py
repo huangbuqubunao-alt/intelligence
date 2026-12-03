@@ -887,6 +887,73 @@ _LEADING_CITATION_ATTR_RE = re.compile(
 _BARE_ATTRIBUTION_LEADIN_RE = re.compile(
     r"^(?:(?:明确|直接|清晰|清楚)?(?:指出|显示|表明|说明|提到|认为|表示|强调|记录|记载|测得|报告|给出|称))[：:，,\s]*"
 )
+_LEADING_PREPOSITION_STUB_RE = re.compile(
+    r"^(?:据|根据|依据|按|按照|依照|参照|对照|结合|基于|综合|从|在|对于|关于|就|由|经|因)?\s*"
+    r"(?:原文|原话|资料|材料|来源|证据|笔记|备忘|记录|文稿|文档|视频|内容|上述|该|此|本)?"
+    r"(?:中|内|里|上|处|所(?:述|载|示|记)|可(?:知|见)|得(?:知|悉)|看(?:出|来)?|而言|来说|来看待)?$"
+    r"|^\s*(?:according\s+to|based\s+on|per|from|in|cf\.?)\s*$",
+    re.IGNORECASE,
+)
+_TRAILING_CROSS_REF_STUB_WORDS = frozenset(
+    {
+        "见",
+        "详",
+        "详参",
+        "参见",
+        "详见",
+        "请见",
+        "参考",
+        "参考资料",
+        "参考来源",
+        "see",
+        "ref",
+        "refer",
+        "refer to",
+    }
+)
+_TRAILING_CROSS_REF_STUB_RE = re.compile(
+    r"^(?:具体|详细|详情|请)?(?:参见|详见|请见|见|参考资料|参考来源|参考)\s*[:：]?$",
+    re.IGNORECASE,
+)
+_BARE_PREPOSITION_LEADIN_PREFIX_RE = re.compile(
+    r"^(?:(?:据|根据|依据|按|按照|依照|参照|对照|结合|基于|综合|从|对于|关于)\s*[，,：:；;、]+|"
+    r"\b(?:according\s+to|based\s+on|per)\b\s*[,，:：]+)",
+    re.IGNORECASE,
+)
+_PREPOSITION_REF_LEADIN_RE = re.compile(
+    r"^(?:(?:据|根据|依据|按|按照|依照|参照|对照|结合|基于|综合|从)\s*|"
+    r"\b(?:according\s+to|based\s+on|per)\b\s*)"
+    r"(?:\[\s*E\d{1,4}\s*\]|E\d{1,4})(?![A-Za-z0-9_])",
+    re.IGNORECASE,
+)
+
+
+def _is_leading_citation_leadin_subclause(
+    sub: str, *, next_has_ref: bool = False
+) -> bool:
+    """Return True when a cited subclause serves only as a leading citation lead-in."""
+    if _extract_typed_facts(sub, is_claim=True):
+        return False
+    if _CITATION_FRAMING_LEADIN_RE.search(sub):
+        return True
+    if next_has_ref:
+        return False
+    nfkc_sub = unicodedata.normalize("NFKC", str(sub or "")).strip()
+    no_refs = _E_REF_TOKEN_RE.sub(" ", _E_REF_BRACKET_GROUP_RE.sub(" ", nfkc_sub))
+    trimmed = re.sub(r"\s+", " ", no_refs).strip(
+        ".,;:!?，。；：！？、\"'“”‘’()（）[]【】-—~ "
+    )
+    if trimmed.lower() in _TRAILING_CROSS_REF_STUB_WORDS or (
+        trimmed and _TRAILING_CROSS_REF_STUB_RE.match(trimmed)
+    ):
+        return False
+    if not trimmed or not _is_substantive_cited_subclause(sub):
+        return True
+    if _PREPOSITION_REF_LEADIN_RE.search(nfkc_sub):
+        return True
+    if _LEADING_PREPOSITION_STUB_RE.fullmatch(trimmed):
+        return True
+    return bool(_LEADING_CITATION_ATTR_RE.search(sub))
 
 
 def _split_top_level_comma_clauses(clause: str) -> list[tuple[str, str]]:
@@ -1808,6 +1875,8 @@ _BILINGUAL_CONCEPT_GROUPS: tuple[tuple[str, str], ...] = (
     ("c:crash", r"(?:崩溃|宕机|\bcrash(?:es|ed|ing)?\b)"),
     ("c:repro", r"(?:复现|重放|\breproduc(?:e|ible|ibility)\b|\breplay\b)"),
     ("c:schema", r"(?:校验|约束|\bschema\b|\bvalidat(?:e|ion)\b)"),
+    ("c:sensor", r"(?:传感器|\bsensors?\b)"),
+    ("c:causal", r"(?:因果|\bcausal(?:ity|ly)?\b|\bcausation\b)"),
     ("c:budget", r"(?:预算|拨款|采购|经费|招标|中标|报销|\bbudgets?\b|\bprocurement\b|\bfunding\b)"),
     ("c:approval", r"(?:批准|获批|审批|立项|核准|\bapprov(?:e|ed|al|ing)\b)"),
     ("c:defect", r"(?:损坏|破损|故障|失灵|烧毁|报废|受损|断电|漏电|漂移|污染|篡改|造假|作弊|(?<!fail-)失效(?!闭合)|\bbroken\b|\bdamaged\b|\bfaulty\b|\bdefective\b|\bmalfunction(?:s|ed|ing)?\b)"),
@@ -2721,19 +2790,34 @@ _RESIDUAL_SOURCE_LEADIN_RE = re.compile(
 )
 
 
+def _strip_leading_attribution_leadin(
+    text: str, *, strip_connector: bool = False
+) -> str:
+    """Repeatedly strip leading connectors, framing phrases, and dangling citation lead-ins."""
+    cleaned = str(text or "").strip()
+    while cleaned:
+        prev = cleaned
+        if strip_connector:
+            cleaned = _LEADING_CONNECTOR_STRIP_RE.sub("", cleaned).lstrip("，,：:；;、 ").strip()
+        cleaned = _LEADING_FRAMING_CLAUSE_RE.sub("", cleaned).lstrip("，,：:；;、 ").strip()
+        cleaned = _CITATION_FRAMING_LEADIN_RE.sub("", cleaned).lstrip("，,：:；;、 ").strip()
+        cleaned = _RESIDUAL_SOURCE_LEADIN_RE.sub("", cleaned).lstrip("，,：:；;、 ").strip()
+        cleaned = _BARE_ATTRIBUTION_LEADIN_RE.sub("", cleaned).lstrip("，,：:；;、 ").strip()
+        cleaned = _BARE_PREPOSITION_LEADIN_PREFIX_RE.sub("", cleaned).lstrip("，,：:；;、 ").strip()
+        if cleaned == prev:
+            break
+    return cleaned
+
+
 def _has_unsupported_residual_predicate(
     clean_clause: str,
     excerpts: Sequence[str],
     ev_sentences: Sequence[str],
 ) -> bool:
     """Detect piggybacked unsupported predicates attached onto a valid fact clause."""
-    probe = unicodedata.normalize("NFKC", str(clean_clause or "")).strip()
-    if not probe:
-        return False
-    probe = _LEADING_FRAMING_CLAUSE_RE.sub("", probe).lstrip("，,：:；;、 ").strip()
-    probe = _CITATION_FRAMING_LEADIN_RE.sub("", probe).lstrip("，,：:；;、 ").strip()
-    probe = _RESIDUAL_SOURCE_LEADIN_RE.sub("", probe).lstrip("，,：:；;、 ").strip()
-    probe = _BARE_ATTRIBUTION_LEADIN_RE.sub("", probe).lstrip("，,：:；;、 ").strip()
+    probe = _strip_leading_attribution_leadin(
+        unicodedata.normalize("NFKC", str(clean_clause or "")).strip()
+    )
     if not probe:
         return False
 
@@ -2822,9 +2906,7 @@ def _has_unsupported_residual_predicate(
         return covered_zh, uncovered_zh, max_uncovered_span, len(seg_en_words), total_en_words
 
     for seg in raw_segments:
-        cleaned_seg = _LEADING_CONNECTOR_STRIP_RE.sub("", seg).lstrip("，,：:；;、 ").strip()
-        cleaned_seg = _RESIDUAL_SOURCE_LEADIN_RE.sub("", cleaned_seg).lstrip("，,：:；;、 ").strip()
-        cleaned_seg = _BARE_ATTRIBUTION_LEADIN_RE.sub("", cleaned_seg).lstrip("，,：:；;、 ").strip()
+        cleaned_seg = _strip_leading_attribution_leadin(seg, strip_connector=True)
         if not cleaned_seg:
             continue
         if _LEADING_FRAMING_CLAUSE_RE.search(cleaned_seg) or _CITATION_FRAMING_LEADIN_RE.search(cleaned_seg):
@@ -2896,18 +2978,51 @@ _MAIN_PREDICATE_NEG_RE = re.compile(
     r"(?:不足以|不构成|不代表|不意味|不存在|不成立|不满足|不符合|不能|无法|不可|不支持|不具备|并不|不是|并非|而非|难以|无从|无力|未能)"
 )
 _PRE_NEG_LEAD_STRIP_RE = re.compile(
-    r"^(?:因为|由于|鉴于|因此|所以|此外|另外|同时|但是|不过|然而|而且|并且|且|并|而|但|故|这些|那些|该|此|上述|现有|当前|目前|本次|此次|本|其|这|那)+\s*"
+    r"^(?:因为|由于|鉴于|因此|所以|此外|另外|同时|但是|不过|然而|而且|并且|且|并|而|但|故|这些|那些|这一|这项|这种|这个|该项|该|此|上述|现有|当前|目前|本次|此次|本|其|这|那)+\s*"
 )
-_PRE_NEG_NEUTRAL_RE = re.compile(
-    r"(?:测得|记录|记载|观测|获取|采集|所得|展示|呈现|提供|给出|显示|表明|说明|指出|支撑|相关|对应|所有|全部|各组|两处|两个|两次|同一|该次|目前|当前|现有|上述|本次|此次|数据|读数|结果|情况|指标|特征|方面|方式|方法|过程|问题|现象)"
+_PREMISE_MULTI_NEUTRAL_RE = re.compile(
+    r"(?:但是|不过|然而|而且|并且|以及|或者|还是|因为|所以|因此|虽然|如果|即使|只能|仅能|"
+    r"不能|无法|不可|没有|并未|尚未|已经|目前|现在|当前|同时|另外|此外|其中|包括|关于|对于|"
+    r"根据|依据|基于|按照|结合|来自|出自|源于|由于|鉴于|分别|两者|两处|两个|两次|同一|该次|"
+    r"上述|现有|本次|此次|指出|提到|认为|表示|以上|以下|左右|大约|超过|多于|少于|足够|非常|"
+    r"仍然|依然|一直|继续|对比|相比|扩大|缩小|变化|增幅|降幅|这些|那些|这一|这项|这种|"
+    r"这个|该项|所有|全部|各组|仅为|只是|进行|通过|直接|严格|范围|限定|可信|作答|验证|"
+    r"判断|要点|结论|摘要|原文|原话|来源|材料|资料|片段|时间轴|绑定|标注|证据|成为|作为|"
+    r"用于|用来|使用|采用|明确|足以|不足以|不构成|不代表|不意味|不存在|不成立|不满足|不符合|"
+    r"难以|无从|无力|未能|确立|建立|推断|证明|论证|说明|消除|限制|有效性|可复现性?|复现性?|"
+    r"样本量?|偏差|水平)"
 )
-_UNVERIFIED_STATE_MODIFIER_RE = re.compile(
-    r"(?:已|已经|尚未|未经|未曾|被|遭|受|过时|老化|陈旧|异常|损坏|破损|故障|失灵|受损|漏电|漂移|污染|篡改|造假|作弊|私自|擅自|违规|新购|外购|第三方|外部)"
+_PREMISE_STRUCT_PARTICLES_RE = re.compile(r"[的地得与和及或而]")
+_PREMISE_MODIFIER_SPLIT_RE = re.compile(
+    r"(?:使用|采用|用|以|对|由|因|由于|鉴于|来自|出自|源于|基于|依赖|将|把|使|让|令|"
+    r"排除|消除|确立|建立|推断|证明|论证|说明|代表|不足以|无法|不能|难以|未能|仅|只|均|都|还|也)"
 )
-_MODIFIER_MULTI_NEUTRAL_RE = re.compile(
-    r"(?:已经|尚未|未经|未曾|由于|因为|这些|那些|上述|目前|当前|现有|本次|此次|相关|对应|测得|记录|记载|观测|获取|采集|所得|展示|呈现|提供|给出|显示|表明|说明|指出|支撑|所有|全部|各组|两处|两个|两次|同一|该次|数据|读数|结果|情况|指标|特征|方面|方式|方法|过程|问题|现象)"
+_ABSTRACT_OUTCOME_HEAD_RE = re.compile(
+    r"^(?:因果效应|因果关系|因果联系|因果结论|相关性|差异|变化规律|归因|影响)"
 )
-_MODIFIER_LEADING_SINGLE_RE = re.compile(r"^(?:已|被|遭|受|的|了|着)+")
+_SAFE_REPORTING_MOD_RE = re.compile(
+    r"^(?:测得|记录|记载|观测|采集|获取|所得|报告|给出|展示|显示|说明|表明|指出|"
+    r"上述|本次|此次|当前|目前|现有|这些|那些|两个|两处|两次|单日|上午|午间|中午|"
+    r"未交换传感器|未交换|表面温度?|空气温度|热应激|演示性质|演示)$"
+)
+_SAFE_ENTITY_SUFFIX_RE = re.compile(
+    r"^(?:位置|方位|地点|场所|读数|数据|数值|方法|方式|对比|比较|重复|测量|观测|差异|配对|测点|记录|结果)"
+)
+_CONCRETE_ENTITY_NOUN_PATTERN = (
+    r"传感器|测温仪|探头|仪器|设备|装置|硬件|器件|机器|工具|"
+    r"研究|实验|试验|方案|预算|经费|采购|机构|团队|公司|药物|样品|样本"
+)
+_CONCRETE_ENTITY_PREFIX_RE = re.compile(
+    rf"([\u4e00-\u9fff]{{2,8}}?)({_CONCRETE_ENTITY_NOUN_PATTERN})"
+)
+_CONCRETE_ENTITY_SUFFIX_RE = re.compile(
+    rf"({_CONCRETE_ENTITY_NOUN_PATTERN})(?:已经?|仍|正|刚|被|却|较|很)?([\u4e00-\u9fff]{{2,4}})"
+)
+_EN_UNVERIFIED_MODIFIER_RE = re.compile(
+    r"\b(imported|second[- ]?hand|recently\s+replaced|replaced|uncalibrated|broken|damaged|faulty|defective|malfunctioning|outdated|approved|third[- ]?party|external|expired|unverified)\b"
+    r"|\b(used|foreign|fresh|old|new)\s+(?:sensors?|devices?|thermometers?|instruments?|equipment|probes?|data|readings?)\b",
+    re.IGNORECASE,
+)
 
 
 def _has_ungrounded_negated_premise(
@@ -2916,16 +3031,27 @@ def _has_ungrounded_negated_premise(
     ev_sentences: Sequence[str],
 ) -> bool:
     """Reject negated claims carrying ungrounded presupposed subjects or state modifiers."""
-    probe = _E_REF_TOKEN_RE.sub(
+    raw_no_refs = _E_REF_TOKEN_RE.sub(
         " ", _E_REF_BRACKET_GROUP_RE.sub(" ", unicodedata.normalize("NFKC", str(clean_clause or "")))
     ).strip()
+    probe = _strip_leading_attribution_leadin(raw_no_refs)
     if not probe:
         return False
-    probe = _LEADING_FRAMING_CLAUSE_RE.sub("", probe).lstrip("，,：:；;、 ").strip()
-    probe = _CITATION_FRAMING_LEADIN_RE.sub("", probe).lstrip("，,：:；;、 ").strip()
-    probe = _RESIDUAL_SOURCE_LEADIN_RE.sub("", probe).lstrip("，,：:；;、 ").strip()
-    probe = _BARE_ATTRIBUTION_LEADIN_RE.sub("", probe).lstrip("，,：:；;、 ").strip()
-    if not probe or not re.search(r"[\u4e00-\u9fff]", probe):
+
+    ev_en_stems = {
+        w[:5]
+        for s in list(excerpts) + list(ev_sentences)
+        for w in re.findall(r"[a-z]{3,}", _normalize_anchor_text(s))
+        if w not in _GENERIC_STOPWORDS_EN
+    }
+    if _has_explicit_negation(probe):
+        for m_en in _EN_UNVERIFIED_MODIFIER_RE.finditer(probe):
+            mod_word = m_en.group(1) or m_en.group(2) or ""
+            stem = re.sub(r"[^a-z]", "", mod_word.lower())[:5]
+            if stem and stem not in ev_en_stems:
+                return True
+
+    if not re.search(r"[\u4e00-\u9fff]", probe):
         return False
 
     ev_zh_tokens: set[str] = set()
@@ -2946,28 +3072,19 @@ def _has_ungrounded_negated_premise(
     for concept in ev_concepts:
         ev_zh_tokens.update(_CONCEPT_COVERAGE_TERMS.get(concept, ()))
 
-    def _measure_premise_coverage(
-        text_slice: str, *, preserve_short_state: bool = False
-    ) -> tuple[int, int, int]:
+    def _measure_premise_coverage(text_slice: str) -> tuple[int, int, int]:
         norm_slice = _normalize_anchor_text(text_slice)
-        if preserve_short_state:
-            rz = _MODIFIER_MULTI_NEUTRAL_RE.sub(" ", norm_slice)
-        else:
-            rz = _RESIDUAL_ZH_NEUTRAL_RE.sub(" ", norm_slice)
-            rz = _META_STUB_WORDS_ZH_RE.sub(" ", rz)
-            rz = _PRE_NEG_NEUTRAL_RE.sub(" ", rz)
+        rz = _PREMISE_MULTI_NEUTRAL_RE.sub(" ", norm_slice)
+        rz = _PREMISE_STRUCT_PARTICLES_RE.sub(" ", rz)
         cov = 0
         unc = 0
         max_sp = 0
         for run in re.findall(r"[\u4e00-\u9fff]{2,}", rz):
-            target = _MODIFIER_LEADING_SINGLE_RE.sub("", run) if preserve_short_state else run
-            if len(target) < 2:
-                continue
-            n = len(target)
+            n = len(run)
             c_arr = [False] * n
             for i in range(n):
                 for sp in (2, 3, 4):
-                    if i + sp <= n and target[i : i + sp] in ev_zh_tokens:
+                    if i + sp <= n and run[i : i + sp] in ev_zh_tokens:
                         for k in range(i, i + sp):
                             c_arr[k] = True
             cur = 0
@@ -2982,43 +3099,80 @@ def _has_ungrounded_negated_premise(
                     cur = 0
         return cov, unc, max_sp
 
-    for raw_seg in re.split(r"[，,；;。！？!?\n]+", probe):
-        seg = _LEADING_CONNECTOR_STRIP_RE.sub("", raw_seg).lstrip("，,：:；;、 ").strip()
-        seg = _RESIDUAL_SOURCE_LEADIN_RE.sub("", seg).lstrip("，,：:；;、 ").strip()
-        seg = _BARE_ATTRIBUTION_LEADIN_RE.sub("", seg).lstrip("，,：:；;、 ").strip()
-        if not seg:
-            continue
+    segs = [
+        _strip_leading_attribution_leadin(s, strip_connector=True)
+        for s in re.split(r"[，,；;。！？!?\n]+", probe)
+    ]
+    segs = [s for s in segs if s]
+    has_any_neg = any(_MAIN_PREDICATE_NEG_RE.search(sg) for sg in segs)
+
+    for seg in segs:
         neg_matches = list(_MAIN_PREDICATE_NEG_RE.finditer(seg))
         if neg_matches:
             last_neg = neg_matches[-1]
             if last_neg.start() > 0:
-                pre = _PRE_NEG_LEAD_STRIP_RE.sub(
-                    "", _RESIDUAL_SOURCE_LEADIN_RE.sub("", seg[: last_neg.start()].strip()).strip()
-                ).strip()
+                pre = _PRE_NEG_LEAD_STRIP_RE.sub("", seg[: last_neg.start()].strip()).strip()
                 if pre:
                     cov, unc, max_sp = _measure_premise_coverage(pre)
                     ratio = unc / max(1, cov + unc)
                     if (cov == 0 and unc >= 3) or (unc >= 4 and max_sp >= 4 and ratio >= 0.55):
                         return True
-                    if "的" in pre:
-                        for mod_raw in pre.split("的")[:-1]:
-                            mod = _PRE_NEG_LEAD_STRIP_RE.sub("", mod_raw.strip()).strip()
-                            if not mod:
-                                continue
-                            mc, mu, _ = _measure_premise_coverage(mod)
-                            if mc == 0 and mu >= 3:
-                                return True
-        if "的" in seg:
-            for mod_raw in seg.split("的")[:-1]:
-                local_mod = re.split(
-                    r"(?:用|以|对|由|因|将|把|使|让|令|排除|消除|基于|依赖|采用|使用|不足以|无法|不能|难以|未能)",
-                    mod_raw,
-                )[-1]
-                local_mod = _PRE_NEG_LEAD_STRIP_RE.sub("", local_mod.strip()).strip()
-                if not local_mod or not _UNVERIFIED_STATE_MODIFIER_RE.search(local_mod):
+        if has_any_neg and "的" in seg:
+            de_parts = seg.split("的")
+            for idx in range(len(de_parts) - 1):
+                mod_raw = de_parts[idx]
+                head_clean = re.sub(
+                    r"^(?:两处|两个|两次|这些|那些|这一|这项|这种|这个|所有|全部|任何|上述)+\s*",
+                    "",
+                    de_parts[idx + 1].strip(),
+                ).strip()
+                if _ABSTRACT_OUTCOME_HEAD_RE.match(head_clean):
                     continue
-                mc, mu, _ = _measure_premise_coverage(local_mod, preserve_short_state=True)
+                local_mod = _PREMISE_MODIFIER_SPLIT_RE.split(mod_raw)[-1].strip()
+                local_mod = re.sub(
+                    r"^(?:这一|这项|这种|这个|该项|该|此|本|其|这|那|是|为)+\s*",
+                    "",
+                    local_mod,
+                ).strip()
+                if not local_mod or _SAFE_REPORTING_MOD_RE.fullmatch(local_mod):
+                    continue
+                mc, mu, _ = _measure_premise_coverage(local_mod)
                 if mc == 0 and mu >= 2:
+                    return True
+        if has_any_neg:
+            for m_pref in _CONCRETE_ENTITY_PREFIX_RE.finditer(seg):
+                pref = _PREMISE_MODIFIER_SPLIT_RE.split(m_pref.group(1))[-1].strip()
+                pref = re.sub(
+                    r"^(?:这一|这项|这种|这个|该项|该|此|本|其|这|那|为|以|用|没|未|不|无|从|按|由|仍|却|也|还|只|仅|都|均)+",
+                    "",
+                    pref,
+                ).strip()
+                if not pref or _SAFE_REPORTING_MOD_RE.fullmatch(pref):
+                    continue
+                mc, mu, _ = _measure_premise_coverage(pref)
+                if mc == 0 and mu >= 2:
+                    return True
+            for m_suf in _CONCRETE_ENTITY_SUFFIX_RE.finditer(seg):
+                suf_body = m_suf.group(2).strip()
+                suf = _PREMISE_MODIFIER_SPLIT_RE.split(suf_body)[0].strip()
+                suf = re.sub(r"^(?:和|与|及|或|的|在|上|中|里)+", "", suf).strip()
+                if (
+                    not suf
+                    or _SAFE_REPORTING_MOD_RE.fullmatch(suf)
+                    or _SAFE_ENTITY_SUFFIX_RE.match(suf)
+                ):
+                    continue
+                sc_s, su_s, _ = _measure_premise_coverage(suf)
+                if sc_s == 0 and su_s >= 2 and not _ABSTRACT_OUTCOME_HEAD_RE.match(suf):
+                    return True
+            if not neg_matches:
+                m_origin = re.search(r"(?:来自|出自|源于)\s*([\u4e00-\u9fff]{2,})", seg)
+                if m_origin:
+                    oc, ou, _ = _measure_premise_coverage(m_origin.group(1))
+                    if oc == 0 and ou >= 2:
+                        return True
+                sc, su, ssp = _measure_premise_coverage(seg)
+                if (sc == 0 and su >= 3) or (ssp >= 3 and su / max(1, sc + su) >= 0.45):
                     return True
     return False
 
@@ -3028,12 +3182,10 @@ def _is_non_fact_subclause_supported(
     excerpts: Sequence[str],
     ev_sentences: Sequence[str],
 ) -> bool:
-    cleaned = _E_REF_TOKEN_RE.sub(
+    raw_no_refs = _E_REF_TOKEN_RE.sub(
         " ", _E_REF_BRACKET_GROUP_RE.sub(" ", str(sub_text or ""))
     ).strip()
-    cleaned = _LEADING_CONNECTOR_STRIP_RE.sub("", cleaned).lstrip("，,：:；;、 ").strip()
-    cleaned = _RESIDUAL_SOURCE_LEADIN_RE.sub("", cleaned).lstrip("，,：:；;、 ").strip()
-    cleaned = _BARE_ATTRIBUTION_LEADIN_RE.sub("", cleaned).lstrip("，,：:；;、 ").strip()
+    cleaned = _strip_leading_attribution_leadin(raw_no_refs, strip_connector=True)
     if not cleaned:
         return True
     if _LEADING_FRAMING_CLAUSE_RE.search(cleaned) or _CITATION_FRAMING_LEADIN_RE.search(cleaned):
@@ -3227,6 +3379,10 @@ def _evaluate_clause_against_cited_evidence_cached(
                 if not _is_non_fact_subclause_supported(tail_part, excerpts, ev_sentences):
                     return False, "UNSUPPORTED_CLAIM_UNVERIFIED", "REJECTED"
             if same_script_excerpts and _has_unsupported_residual_predicate(
+                clean_clause_probe, excerpts, ev_sentences
+            ):
+                return False, "UNSUPPORTED_CLAIM_UNVERIFIED", "REJECTED"
+            if same_script_excerpts and _has_ungrounded_negated_premise(
                 clean_clause_probe, excerpts, ev_sentences
             ):
                 return False, "UNSUPPORTED_CLAIM_UNVERIFIED", "REJECTED"
@@ -3478,6 +3634,10 @@ def _evaluate_clause_against_cited_evidence_cached(
                 ):
                     if not check_domain_support:
                         return True, None, "HEURISTIC_ONLY"
+                    if _has_ungrounded_negated_premise(
+                        clean_clause_probe, excerpts, ev_sentences
+                    ):
+                        return False, "UNSUPPORTED_CLAIM_UNVERIFIED", "REJECTED"
                     return (
                         True,
                         None,
@@ -3778,6 +3938,10 @@ def _evaluate_clause_against_cited_evidence_cached(
     }
     if ev_concepts and ((claim_concepts & _STRICT_SPECIFIC_CONCEPTS) - ev_concepts):
         return False, "UNSUPPORTED_CLAIM_UNVERIFIED", "REJECTED"
+    if _has_ungrounded_negated_premise(
+        clean_clause_probe, pool_excerpts, pool_sentences
+    ):
+        return False, "UNSUPPORTED_CLAIM_UNVERIFIED", "REJECTED"
     overlap = (claim_concepts | claim_en) & (ev_concepts | ev_en)
     family_related = any(
         bool(claim_concepts & fam) and bool(ev_concepts & fam)
@@ -4077,9 +4241,8 @@ def _prune_ungrounded_ref_clauses(
                     for p_txt, _ in top_subs[:cand_lead_idx]
                 ):
                     cand_lead_sub = top_subs[cand_lead_idx][0]
-                    if not _extract_typed_facts(cand_lead_sub, is_claim=True) and (
-                        _CITATION_FRAMING_LEADIN_RE.search(cand_lead_sub)
-                        or _LEADING_CITATION_ATTR_RE.search(cand_lead_sub)
+                    if _is_leading_citation_leadin_subclause(
+                        cand_lead_sub, next_has_ref=False
                     ):
                         is_single_leading_ref = True
                         lead_idx = cand_lead_idx
@@ -4258,28 +4421,39 @@ def _prune_ungrounded_ref_clauses(
                 attach_next_as_leadin_claim = False
                 continue
             if attach_next_as_leadin_claim and not sub_has_valid:
-                attach_next_as_leadin_claim = False
+                attach_next_as_leadin_claim = bool(
+                    sub_i < len(top_subs) - 1
+                    and not _extract_typed_facts(sub, is_claim=True)
+                    and _extract_qualifier_facets(sub)
+                )
                 if _is_substantive_cited_subclause(sub):
                     kept_subs.append((sub, sub_sep))
                     seen_substantive_cited = True
                 continue
             attach_next_as_leadin_claim = False
             if sub_has_valid:
+                can_lead_here = bool(
+                    sub_i == 0
+                    or seen_substantive_cited
+                    or all(
+                        _LEADING_FRAMING_CLAUSE_RE.search(p_txt.strip())
+                        or not _LEADING_CONNECTOR_STRIP_RE.sub(
+                            "", p_txt.strip()
+                        ).strip()
+                        for p_txt, _ in top_subs[:sub_i]
+                    )
+                )
                 is_leading_attr_sub = bool(
-                    sub_i < len(top_subs) - 1
-                    and not _extract_typed_facts(sub, is_claim=True)
-                    and (
-                        _CITATION_FRAMING_LEADIN_RE.search(sub)
-                        or (
-                            _LEADING_CITATION_ATTR_RE.search(sub)
-                            and not _extract_e_ref_nums(top_subs[sub_i + 1][0])
-                        )
+                    can_lead_here
+                    and sub_i < len(top_subs) - 1
+                    and _is_leading_citation_leadin_subclause(
+                        sub,
+                        next_has_ref=bool(_extract_e_ref_nums(top_subs[sub_i + 1][0])),
                     )
                 )
                 if is_leading_attr_sub:
-                    if not seen_substantive_cited or not _extract_typed_facts(sub, is_claim=True):
-                        kept_subs.append((sub, sub_sep))
-                        attach_next_as_leadin_claim = True
+                    kept_subs.append((sub, sub_sep))
+                    attach_next_as_leadin_claim = True
                     continue
                 if _CITATION_FRAMING_LEADIN_RE.search(sub):
                     continue
@@ -4345,8 +4519,12 @@ def _prune_ungrounded_ref_clauses(
             and (
                 _is_substantive_cited_subclause(s_txt)
                 or (
-                    _LEADING_CITATION_ATTR_RE.search(s_txt)
+                    _is_leading_citation_leadin_subclause(s_txt, next_has_ref=False)
                     and len(kept_subs) >= 2
+                    and any(
+                        _is_substantive_cited_subclause(other_txt)
+                        for other_txt, _ in kept_subs
+                    )
                 )
             )
             for s_txt, _ in kept_subs
@@ -4394,13 +4572,11 @@ def _prune_ungrounded_ref_clauses(
                 s_refs = _extract_e_ref_nums(s_txt)
                 s_is_leading_attr = bool(
                     any(f"E{num}" in valid_labels for num in s_refs)
-                    and not _extract_typed_facts(s_txt, is_claim=True)
-                    and (
-                        _CITATION_FRAMING_LEADIN_RE.search(s_txt)
-                        or _LEADING_CITATION_ATTR_RE.search(s_txt)
-                    )
                     and k_i + 1 < len(kept_subs)
-                    and not _extract_e_ref_nums(kept_subs[k_i + 1][0])
+                    and _is_leading_citation_leadin_subclause(
+                        s_txt,
+                        next_has_ref=bool(_extract_e_ref_nums(kept_subs[k_i + 1][0])),
+                    )
                 )
                 if s_is_leading_attr:
                     if any(_extract_e_ref_nums(p_txt) for p_txt, _ in pending_prefix):
@@ -11746,9 +11922,16 @@ class WorkspaceIntelligenceHub:
 
                 def _answer_has_period_quantity(body: str, period_words: tuple[str, ...]) -> bool:
                     for sent in re.split(r"[。！？!?；;\n]+", body):
-                        if any(pw in sent for pw in period_words) and any(
-                            f.kind in {"measure", "pct", "cur"}
-                            for f in _extract_typed_facts(sent, is_claim=True)
+                        if (
+                            any(pw in sent for pw in period_words)
+                            and any(
+                                f.kind in {"measure", "pct", "cur"}
+                                for f in _extract_typed_facts(sent, is_claim=True)
+                            )
+                            and (
+                                not asked_metric_terms
+                                or any(mt in sent for mt in asked_metric_terms)
+                            )
                         ):
                             return True
                     return False

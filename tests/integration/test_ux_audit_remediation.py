@@ -2039,6 +2039,56 @@ def test_r3_p1_01_and_p1_02_grounding_precision_and_recall(
         elif mode == "r10_standalone_approved_budget":
             ans = f"已获批准的采购预算不足以论证因果效应 [{e_causal}]。"
             cites = [{"ref": e_causal, "note_zh": "采购预算"}]
+        elif mode == "r11_according_to_e6":
+            ans = f"据 [{e_noon}]，中午十二点铺装与树荫处的表面温差为 9°C。"
+            cites = [{"ref": e_noon, "note_zh": "午间 9°C"}]
+        elif mode == "r11_leading_prepositions_valid":
+            ans = (
+                f"根据 [{e_morning}]，上午十点铺装与树荫处的表面温差为 8°C。"
+                f"由 [{e_noon}] 可知，中午十二点铺装与树荫处的表面温差为 9°C。"
+                f"从 [{e_causal}] 可见，单日两个配对不足以论证因果效应。"
+            )
+            cites = [{"ref": e_morning, "note_zh": "上午 8°C"}, {"ref": e_noon, "note_zh": "午间 9°C"}, {"ref": e_causal, "note_zh": "因果限制"}]
+        elif mode == "r11_according_to_colon_comma":
+            ans = (
+                f"据 [{e_morning}]：上午十点，铺装与树荫处的表面温差为 8°C。"
+                f"据 [{e_noon}]：中午十二点，铺装与树荫处的表面温差为 9°C。"
+                f"单日两个配对不足以论证因果效应 [{e_causal}]。"
+            )
+            cites = [{"ref": e_morning, "note_zh": "上午 8°C"}, {"ref": e_noon, "note_zh": "午间 9°C"}, {"ref": e_causal, "note_zh": "因果限制"}]
+        elif mode == "r11_according_to_conflict":
+            ans = f"据 [{e_morning}]，上午十点铺装与树荫处的表面温差为 9°C。"
+            cites = [{"ref": e_morning, "note_zh": "错误温差"}]
+        elif mode == "r11_novel_premises_takeaways":
+            ans = f"上午温差为 8°C [{e_morning}]。午间温差为 9°C [{e_noon}]。"
+            takeaways_out = [
+                f"进口的传感器无法论证因果效应 [{e_causal}]。",
+                f"无法用二手的传感器论证因果效应 [{e_causal}]。",
+                f"刚更换过的传感器无法证明因果关系 [{e_causal}]。",
+                f"这两个时段的读数均来自更换后的传感器，无法论证因果效应 [{e_causal}]。",
+                f"原装传感器无法论证因果效应 [{e_causal}]。",
+                f"单日配对且传感器更换不足以论证因果效应 [{e_causal}]。",
+            ]
+            cites = [{"ref": e_morning, "note_zh": "上午 8°C"}, {"ref": e_noon, "note_zh": "午间 9°C"}, {"ref": e_causal, "note_zh": "因果限制"}]
+        elif mode == "r11_novel_premises_direct":
+            ans = (
+                f"上午温差为 8°C [{e_morning}]。"
+                f"午间温差为 9°C [{e_noon}]。"
+                f"进口的传感器无法论证因果效应 [{e_causal}]。"
+                f"无法用二手的传感器论证因果效应 [{e_causal}]。"
+                f"刚更换过的传感器无法证明因果关系 [{e_causal}]。"
+                f"这两个时段的读数均来自更换后的传感器，无法论证因果效应 [{e_causal}]。"
+                f"传感器更换不足以论证因果效应 [{e_causal}]。"
+            )
+            cites = [{"ref": e_morning, "note_zh": "上午 8°C"}, {"ref": e_noon, "note_zh": "午间 9°C"}, {"ref": e_causal, "note_zh": "因果限制"}]
+        elif mode == "r11_metric_abs_in_answer_noon":
+            ans = f"上午温差为 8°C [{e_morning}]。午间日照铺装处记录 35°C [{e_noon}]。单日两个配对不足以论证因果效应 [{e_causal}]。"
+            takeaways_out = [f"午间温差为 9°C [{e_noon}]。"]
+            cites = [{"ref": e_morning, "note_zh": "上午 8°C"}, {"ref": e_noon, "note_zh": "午间 9°C"}, {"ref": e_causal, "note_zh": "因果限制"}]
+        elif mode == "r11_metric_abs_in_answer_morning":
+            ans = f"上午日照铺装处记录 32°C [{e_morning}]。午间温差为 9°C [{e_noon}]。单日两个配对不足以论证因果效应 [{e_causal}]。"
+            takeaways_out = [f"上午温差为 8°C [{e_morning}]。"]
+            cites = [{"ref": e_morning, "note_zh": "上午 8°C"}, {"ref": e_noon, "note_zh": "午间 9°C"}, {"ref": e_causal, "note_zh": "因果限制"}]
         elif mode == "wrong_unit_meter":
             ans = f"上午温差为 8 米 [{e_morning}]。午间温差为 9°C [{e_noon}]。"
             cites = [
@@ -2211,6 +2261,11 @@ def test_r3_p1_01_and_p1_02_grounding_precision_and_recall(
         ("r10_clause_source_leadin", ("午间复测显示", "8°C", "9°C", "因果")),
         ("r10_clause_leading_comma_joined", ("8°C", "9°C", "因果")),
         ("r10_noon_value_metric_first", ("8°C", "9°C", "因果")),
+        ("r11_according_to_e6", ("据 [", "9°C")),
+        ("r11_leading_prepositions_valid", ("8°C", "9°C", "因果")),
+        ("r11_according_to_colon_comma", ("8°C", "9°C", "因果")),
+        ("r11_metric_abs_in_answer_noon", ("8°C", "9°C", "因果")),
+        ("r11_metric_abs_in_answer_morning", ("8°C", "9°C", "因果")),
     ):
         current_case["mode"] = mode
         res_mode = hub.ask_research_question({"question": question})
@@ -2221,6 +2276,12 @@ def test_r3_p1_01_and_p1_02_grounding_precision_and_recall(
         if mode == "r10_noon_value_metric_first":
             assert "35°C" not in sess_mode["answer_zh"]
             assert "9°C" in sess_mode["obsidian_markdown"]
+        elif mode == "r11_metric_abs_in_answer_noon":
+            assert "午间温差为 9°C" in sess_mode["answer_zh"]
+            assert "午间温差为 9°C" in sess_mode["obsidian_markdown"]
+        elif mode == "r11_metric_abs_in_answer_morning":
+            assert "上午温差为 8°C" in sess_mode["answer_zh"]
+            assert "上午温差为 8°C" in sess_mode["obsidian_markdown"]
 
     current_case["mode"] = "r10_noon_abs_only_takeaway"
     abs_only_sess = hub.ask_research_question({"question": question})["session"]
@@ -2231,6 +2292,8 @@ def test_r3_p1_01_and_p1_02_grounding_precision_and_recall(
         ("r10_caveat_approved_takeaway", ("采购预算", "批准")),
         ("r10_caveat_broken_sensors_takeaway", ("损坏", "已损坏的传感器")),
         ("r10_caveat_uncalibrated_takeaway", ("校准", "审计", "过时", "验收")),
+        ("r11_novel_premises_takeaways", ("进口", "二手", "更换", "原装")),
+        ("r11_novel_premises_direct", ("进口", "二手", "更换")),
     ):
         current_case["mode"] = caveat_mode
         cav_sess = hub.ask_research_question({"question": question})["session"]
@@ -2276,13 +2339,14 @@ def test_r3_p1_01_and_p1_02_grounding_precision_and_recall(
         "r9_joint_swap",
         "trailing_attr_tag_wrong_group",
         "r10_clause_leading_conflict",
+        "r11_according_to_conflict",
     ):
         current_case["mode"] = fail_closed_mode
         fc_res = hub.ask_research_question({"question": question})["session"]
         assert fc_res["refused"] is True, f"{fail_closed_mode} should refuse: {fc_res}"
         assert fc_res["fact_verification_state"] == "CITATION_FACT_CONFLICT"
         assert fc_res["citations"] == []
-        for leaked in ("8°C", "9°C", "24°C", "32°C", "26°C", "35°C", "8、", "9 米", "日照处更热", "表面温差", "在树荫处记录表面温度", "记录了表面温度", "记录表面温度", "依据是 B 组记录数据", "指出上午十点时"):
+        for leaked in ("8°C", "9°C", "24°C", "32°C", "26°C", "35°C", "8、", "9 米", "日照处更热", "表面温差", "在树荫处记录表面温度", "记录了表面温度", "记录表面温度", "依据是 B 组记录数据", "指出上午十点时", "据 ["):
             assert leaked not in fc_res["answer_zh"], f"{fail_closed_mode} leaked {leaked}: {fc_res}"
 
     current_case["mode"] = "cross_comma_wrong_group_time"
