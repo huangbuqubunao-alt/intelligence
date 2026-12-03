@@ -13,6 +13,7 @@ Weekly V1 light up natively.
 
 from __future__ import annotations
 
+import ast
 import base64
 import contextlib
 import hashlib
@@ -45,6 +46,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal, InvalidOperation
+from functools import lru_cache
 from http import HTTPStatus
 from pathlib import Path, PureWindowsPath
 from types import SimpleNamespace
@@ -603,6 +605,13 @@ class _PinnedHTTPSConnection(http.client.HTTPSConnection):
         raise OSError("No validated public IP addresses available")
 
 
+class _RejectHttpHandler(urllib.request.HTTPHandler):
+    """Unconditionally reject plain HTTP requests on HTTPS-only download openers."""
+
+    def http_open(self, req: urllib.request.Request) -> http.client.HTTPResponse:
+        raise urllib.error.URLError("拒绝非 HTTPS 下载请求。")
+
+
 class _PinnedHTTPSHandler(urllib.request.HTTPSHandler):
     """urllib HTTPS handler pinned to a single atomic DNS-to-IP resolution."""
 
@@ -614,11 +623,22 @@ class _PinnedHTTPSHandler(urllib.request.HTTPSHandler):
                 "CLOUD_ENDPOINT_BLOCKED",
                 "云端 API 请求协议不受支持，已按安全策略拦截。",
             )
-        expected_host, expected_port, pinned_ips = _verify_cloud_endpoint_dns(
-            req.full_url
-        )
         req_host = (parsed.hostname or "").strip().lower()
         req_port = parsed.port or 443
+        pre_pinned = getattr(req, "_pinned_dns_target", None)
+        if (
+            isinstance(pre_pinned, tuple)
+            and len(pre_pinned) == 3
+            and pre_pinned[0] == req_host
+            and pre_pinned[1] == req_port
+            and isinstance(pre_pinned[2], tuple)
+            and pre_pinned[2]
+        ):
+            expected_host, expected_port, pinned_ips = pre_pinned
+        else:
+            expected_host, expected_port, pinned_ips = _verify_cloud_endpoint_dns(
+                req.full_url
+            )
         if req_host != expected_host or req_port != expected_port:
             raise ApiError(
                 HTTPStatus.BAD_GATEWAY,
@@ -844,11 +864,96 @@ _LEADING_FRAMING_CLAUSE_RE = re.compile(
 )
 _ATTRIBUTION_VERB_RE = re.compile(r"(?:指出|认为|提到|表示|显示|表明|说明|强调|主张|论证|总结|边界)")
 _CONTINUATION_CONNECTOR_RE = re.compile(
-    r"^(?:但|但是|不过|然而|而是|而|因此|所以|从而|进而|以便|以|并|且|同时|使得|导致|才|就|却|则|再)"
+    r"^(?:但|但是|不过|然而|而是|而|因此|所以|从而|进而|以便|以|并|且|同时|使得|导致|才|就|却|则|再|因为|由于|鉴于)"
+)
+_BASELINE_PERIOD_REF_RE = re.compile(
+    r"(?:(?:较|比|相比|相较|高于|低于|大于|小于|多于|少于|沿用|延续|参照|承接)(?:于)?\s*"
+    r"(?:上午|早晨|早上|清晨|中午|午间|正午|下午|午后|晚上|傍晚|夜间|夜晚)"
+    r"(?:(?:的)?(?:表面)?测温(?:方法)?|方法|相比|而言)?|"
+    r"与\s*(?:上午|早晨|早上|清晨|中午|午间|正午|下午|午后|晚上|傍晚|夜间|夜晚)\s*(?:相比|对比|比较))"
+    r"(?!\s*(?:的\s*)?[-+−]?\d)"
+)
+_COMPARATIVE_TRANSITION_RE = re.compile(
+    r"(?:由|从|较|比|高于|低于|相较于?|相比于?)\s*"
+    r"(?P<base_seg>(?:上午|早晨|早上|清晨|中午|午间|正午|下午|午后|晚上|傍晚|夜间|夜晚)[^，,。；;]{0,16}?"
+    r"[-+−]?\d+(?:,\d{3})*(?:\.\d+)?\s*(?:°\s*[CF]|℃|%|元|美元|米)?)"
 )
 _CITATION_FRAMING_LEADIN_RE = re.compile(
     r"^(?:根据|依据|基于|结合|综合|对照|从).*(?:原话|原文|片段|证据|材料|来源|时间轴|段落|记录)"
 )
+_LEADING_CITATION_ATTR_RE = re.compile(
+    r"(?:指出|认为|提到|表示|显示|表明|说明|强调|主张|论证|总结|记录|记载|测得|报告|给出|称)"
+)
+_BARE_ATTRIBUTION_LEADIN_RE = re.compile(
+    r"^(?:(?:明确|直接|清晰|清楚)?(?:指出|显示|表明|说明|提到|认为|表示|强调|记录|记载|测得|报告|给出|称))[：:，,\s]*"
+)
+_LEADING_PREPOSITION_STUB_RE = re.compile(
+    r"^(?:据|根据|依据|按|按照|依照|参照|对照|结合|基于|综合|从|在|对于|关于|就|由|经|因)?\s*"
+    r"(?:原文|原话|资料|材料|来源|证据|笔记|备忘|记录|文稿|文档|视频|内容|上述|该|此|本)?"
+    r"(?:中|内|里|上|处|所(?:述|载|示|记)|可(?:知|见)|得(?:知|悉)|看(?:出|来)?|而言|来说|来看待)?$"
+    r"|^\s*(?:according\s+to|based\s+on|per|from|in|cf\.?)\s*$",
+    re.IGNORECASE,
+)
+_TRAILING_CROSS_REF_STUB_WORDS = frozenset(
+    {
+        "见",
+        "详",
+        "详参",
+        "参见",
+        "详见",
+        "请见",
+        "参考",
+        "参考资料",
+        "参考来源",
+        "see",
+        "ref",
+        "refer",
+        "refer to",
+    }
+)
+_TRAILING_CROSS_REF_STUB_RE = re.compile(
+    r"^(?:具体|详细|详情|请)?(?:参见|详见|请见|见|参考资料|参考来源|参考)\s*[:：]?$",
+    re.IGNORECASE,
+)
+_BARE_PREPOSITION_LEADIN_PREFIX_RE = re.compile(
+    r"^(?:(?:据|根据|依据|按|按照|依照|参照|对照|结合|基于|综合|从|对于|关于)\s*[，,：:；;、]+|"
+    r"\b(?:according\s+to|based\s+on|per)\b\s*[,，:：]+)",
+    re.IGNORECASE,
+)
+_PREPOSITION_REF_LEADIN_RE = re.compile(
+    r"^(?:(?:据|根据|依据|按|按照|依照|参照|对照|结合|基于|综合|从)\s*|"
+    r"\b(?:according\s+to|based\s+on|per)\b\s*)"
+    r"(?:\[\s*E\d{1,4}\s*\]|E\d{1,4})(?![A-Za-z0-9_])",
+    re.IGNORECASE,
+)
+
+
+def _is_leading_citation_leadin_subclause(
+    sub: str, *, next_has_ref: bool = False
+) -> bool:
+    """Return True when a cited subclause serves only as a leading citation lead-in."""
+    if _extract_typed_facts(sub, is_claim=True):
+        return False
+    if _CITATION_FRAMING_LEADIN_RE.search(sub):
+        return True
+    if next_has_ref:
+        return False
+    nfkc_sub = unicodedata.normalize("NFKC", str(sub or "")).strip()
+    no_refs = _E_REF_TOKEN_RE.sub(" ", _E_REF_BRACKET_GROUP_RE.sub(" ", nfkc_sub))
+    trimmed = re.sub(r"\s+", " ", no_refs).strip(
+        ".,;:!?，。；：！？、\"'“”‘’()（）[]【】-—~ "
+    )
+    if trimmed.lower() in _TRAILING_CROSS_REF_STUB_WORDS or (
+        trimmed and _TRAILING_CROSS_REF_STUB_RE.match(trimmed)
+    ):
+        return False
+    if not trimmed or not _is_substantive_cited_subclause(sub):
+        return True
+    if _PREPOSITION_REF_LEADIN_RE.search(nfkc_sub):
+        return True
+    if _LEADING_PREPOSITION_STUB_RE.fullmatch(trimmed):
+        return True
+    return bool(_LEADING_CITATION_ATTR_RE.search(sub))
 
 
 def _split_top_level_comma_clauses(clause: str) -> list[tuple[str, str]]:
@@ -929,6 +1034,39 @@ def _is_substantive_cited_subclause(fragment: str) -> bool:
     return len(cjk_chars) >= 1 or len(digits) >= 1 or len(ascii_letters) >= 2
 
 
+def _is_orphan_bare_value_fragment(fragment: str) -> bool:
+    """Return True if fragment contains typed facts/values with no subject/claim words."""
+    cleaned = unicodedata.normalize("NFKC", str(fragment or ""))
+    cleaned = _E_REF_BRACKET_GROUP_RE.sub(" ", cleaned)
+    cleaned = _E_REF_TOKEN_RE.sub(" ", cleaned)
+    cleaned = _LIST_MARKER_PREFIX_RE.sub("", cleaned.strip()).strip()
+    if not cleaned or not _extract_typed_facts(cleaned, is_claim=True):
+        return False
+    rem = cleaned
+    for pat in (
+        _DATE_YMD_RE,
+        _DATE_MD_RE,
+        _PCT_RE,
+        _CUR_SYMBOL_RE,
+        _CUR_SUFFIX_RE,
+        _HASH_CODE_RE,
+        _ARABIC_WITH_MEASURE_RE,
+        _ARABIC_WITH_UNIT_RE,
+        _ARABIC_BARE_RE,
+    ):
+        rem = pat.sub(" ", rem)
+    rem = re.sub(
+        r"(?:分别为?|依次为?|各自为?|\brespectively\b|和|与|以及|及|或|\band\b|\bor\b)",
+        " ",
+        rem,
+        flags=re.IGNORECASE,
+    )
+    rem = rem.strip(".,;:!?，。；：！？、\"'“”‘’()（）[]【】-—~ ")
+    cjk = re.findall(r"[\u4e00-\u9fff]", rem)
+    ascii_words = re.findall(r"[A-Za-z]{2,}", rem)
+    return not cjk and not ascii_words
+
+
 _CN_NUM_DIGITS: dict[str, int] = {
     "零": 0,
     "〇": 0,
@@ -969,6 +1107,7 @@ _UNIT_CLASS_MAP: dict[str, str] = {
     "支": "item",
     "颗": "item",
     "块": "item",
+    "处": "item",
     "项": "event",
     "条": "event",
     "种": "event",
@@ -1116,7 +1255,7 @@ _MEASURE_UNIT_CLASS_MAP: dict[str, str] = {
     "ms": "dur_ms",
 }
 _CN_UNIT_PAT = (
-    r"小时|分钟|个月|星期|件|个|只|台|套|辆|本|篇|份|张|页|部|支|颗|块|项|条|种|次|轮|步|回|趟|笔|单|人|位|名|口|家|所|座|间|倍|成|折|天|日|周|月|年|岁|秒"
+    r"小时|分钟|个月|星期|件|个|只|台|套|辆|本|篇|份|张|页|部|支|颗|块|处|项|条|种|次|轮|步|回|趟|笔|单|人|位|名|口|家|所|座|间|倍|成|折|天|日|周|月|年|岁|秒"
 )
 _EN_UNIT_PAT = (
     r"items?|pieces?|units?|persons?|people|users?|days?|weeks?|months?|years?|hours?|minutes?|seconds?|times?"
@@ -1188,10 +1327,10 @@ _TREND_DOWN_RE = re.compile(
     re.IGNORECASE,
 )
 _NEG_ZH_RE = re.compile(
-    r"(?:未曾|并未|并没有|尚未|还没有|没有|不曾|不能|无法|不可|不支持|不具备|并不|不是|并非|禁止|拒绝|未)"
+    r"(?:不足以|不构成|不代表|不意味|不存在|不成立|不满足|不符合|未曾|并未|并没有|尚未|还没有|没有|不曾|不能|无法|不可|不支持|不具备|并不|不是|并非|而非|禁止|拒绝|不足|难以|无从|无力|缺乏|未能|未)"
 )
 _NEG_EN_RE = re.compile(
-    r"\b(?:not|never|no|none|cannot|can't|won't|didn't|doesn't|isn't|aren't|wasn't|weren't|without|unable|unsupported|disabled|prohibited|refused)\b",
+    r"\b(?:not|never|no|none|cannot|can't|won't|didn't|doesn't|isn't|aren't|wasn't|weren't|without|unable|unsupported|disabled|prohibited|refused|insufficient|inadequate|lack(?:s|ing)?)\b|\bfails?\s+to\b|\bno\s+evidence\b",
     re.IGNORECASE,
 )
 _GENERIC_CLAIM_STOPWORDS_ZH: frozenset[str] = frozenset(
@@ -1447,7 +1586,10 @@ def _strip_post_citation_tags(text: str) -> str:
     return re.sub(r"(\[E\d+(?:\s*,\s*E?\d+)*\])\s*#\d+[.。!?]*$", r"\1", text)
 
 
-def _extract_typed_facts(text: str, *, is_claim: bool = False) -> list[_TypedFact]:
+@lru_cache(maxsize=4096)
+def _extract_typed_facts_cached(
+    text: str, is_claim: bool = False
+) -> tuple[_TypedFact, ...]:
     cleaned = unicodedata.normalize("NFKC", str(text or ""))
     if is_claim:
         cleaned = _strip_post_citation_tags(cleaned)
@@ -1548,6 +1690,15 @@ def _extract_typed_facts(text: str, *, is_claim: bool = False) -> list[_TypedFac
             _add("count", unit_cls, _fmt_decimal(val), m.group(0))
     masked = _ARABIC_WITH_UNIT_RE.sub(" ", masked)
 
+    # Mask clock-time expressions before bare Arabic number extraction (handled by clock_time qualifier facet)
+    clock_spans = _extract_clock_times_with_spans(masked)
+    if clock_spans:
+        masked_chars = list(masked)
+        for c_start, c_end, _hhmm in clock_spans:
+            for c_pos in range(c_start, c_end):
+                masked_chars[c_pos] = " "
+        masked = "".join(masked_chars)
+
     # 8. Remaining bare Arabic numbers (not bound to units)
     for m in _ARABIC_BARE_RE.finditer(masked):
         val = _scale_decimal(m.group(2), m.group(3), m.group(1))
@@ -1562,6 +1713,13 @@ def _extract_typed_facts(text: str, *, is_claim: bool = False) -> list[_TypedFac
             continue
         raw_cn = m.group(1)
         unit_str = m.group(2)
+        if (
+            raw_cn == "一"
+            and unit_str == "步"
+            and m.start() > 0
+            and masked[m.start() - 1] in {"进", "退", "更"}
+        ):
+            continue
         if is_claim and raw_cn == "一" and unit_str == "个":
             prefix = masked[max(0, m.start() - 4) : m.start()]
             if not re.search(r"(?:人数|数量|共有|总计|共|为|达|仅|剩)", prefix):
@@ -1571,7 +1729,11 @@ def _extract_typed_facts(text: str, *, is_claim: bool = False) -> list[_TypedFac
         if val is not None and unit_cls:
             _add("count", unit_cls, _fmt_decimal(val), m.group(0))
 
-    return facts
+    return tuple(facts)
+
+
+def _extract_typed_facts(text: str, *, is_claim: bool = False) -> list[_TypedFact]:
+    return list(_extract_typed_facts_cached(text, is_claim))
 
 
 _GENERIC_COUNTABLE_UNIT_CLASSES: frozenset[str] = frozenset(
@@ -1584,6 +1746,13 @@ def _fact_matches_in_sentence(
 ) -> bool:
     for ef in ev_facts:
         if claim_fact.kind == ef.kind and claim_fact.unit == ef.unit and claim_fact.value == ef.value:
+            return True
+        if (
+            claim_fact.kind == "count"
+            and ef.kind == "count"
+            and claim_fact.value == ef.value
+            and {claim_fact.unit, ef.unit} == {"item", "event"}
+        ):
             return True
         if (
             claim_fact.kind == "count"
@@ -1613,6 +1782,7 @@ def _extract_trend_direction(text: str) -> str | None:
     return None
 
 
+@lru_cache(maxsize=4096)
 def _normalize_anchor_text(text: str) -> str:
     norm = unicodedata.normalize("NFKC", str(text or "")).lower()
     norm = _E_REF_BRACKET_GROUP_RE.sub(" ", norm)
@@ -1622,7 +1792,7 @@ def _normalize_anchor_text(text: str) -> str:
     norm = _TREND_UP_RE.sub(" ", norm)
     norm = _TREND_DOWN_RE.sub(" ", norm)
     # Canonicalize tight synonyms before anchor/overlap checks
-    for src, dst in (("营收", "收入"), ("销售额", "销售"), ("共销售", "销售"), ("客单价", "售价"), ("价格", "售价"), ("revenue", "income"), ("sales", "sale")):
+    for src, dst in (("营收", "收入"), ("销售额", "销售"), ("共销售", "销售"), ("客单价", "售价"), ("价格", "售价"), ("午间", "中午"), ("因果关系", "因果效应"), ("revenue", "income"), ("sales", "sale")):
         norm = norm.replace(src, dst)
     return norm
 
@@ -1672,7 +1842,7 @@ _BILINGUAL_CONCEPT_GROUPS: tuple[tuple[str, str], ...] = (
     ("c:profit", r"(?:利润|盈利|毛利|\bprofits?\b|\bmargins?\b)"),
     ("c:cost", r"(?:成本|费用|开销|\bcosts?\b|\bexpenses?\b)"),
     ("c:price", r"(?:售价|价格|客单价|\bpric(?:e|es|ing)\b)"),
-    ("c:temp", r"(?:温度|气温|\btemperature\b|\bcelsius\b)"),
+    ("c:temp", r"(?:温度|温差|气温|°[Cc]|℃|摄氏度|\btemperature\b|\bcelsius\b)"),
     ("c:perf", r"(?:性能|提速|吞吐|延迟|\bperformances?\b|\blatency\b|\bthroughput\b|\bspeed\b)"),
     ("c:search", r"(?:搜索|检索|查询|\bsearch(?:es|ing)?\b|\bretriev(?:e|al)\b|\bquer(?:y|ies)\b)"),
     ("c:index", r"(?:索引|\bindex(?:ing|ed|es)?\b)"),
@@ -1705,6 +1875,11 @@ _BILINGUAL_CONCEPT_GROUPS: tuple[tuple[str, str], ...] = (
     ("c:crash", r"(?:崩溃|宕机|\bcrash(?:es|ed|ing)?\b)"),
     ("c:repro", r"(?:复现|重放|\breproduc(?:e|ible|ibility)\b|\breplay\b)"),
     ("c:schema", r"(?:校验|约束|\bschema\b|\bvalidat(?:e|ion)\b)"),
+    ("c:sensor", r"(?:传感器|\bsensors?\b)"),
+    ("c:causal", r"(?:因果|\bcausal(?:ity|ly)?\b|\bcausation\b)"),
+    ("c:budget", r"(?:预算|拨款|采购|经费|招标|中标|报销|\bbudgets?\b|\bprocurement\b|\bfunding\b)"),
+    ("c:approval", r"(?:批准|获批|审批|立项|核准|\bapprov(?:e|ed|al|ing)\b)"),
+    ("c:defect", r"(?:损坏|破损|故障|失灵|烧毁|报废|受损|断电|漏电|漂移|污染|篡改|造假|作弊|(?<!fail-)失效(?!闭合)|\bbroken\b|\bdamaged\b|\bfaulty\b|\bdefective\b|\bmalfunction(?:s|ed|ing)?\b)"),
 )
 _COMPILED_CONCEPTS: tuple[tuple[str, re.Pattern[str]], ...] = tuple(
     (tag, re.compile(pat, re.IGNORECASE)) for tag, pat in _BILINGUAL_CONCEPT_GROUPS
@@ -1728,11 +1903,15 @@ _STRICT_SPECIFIC_CONCEPTS: frozenset[str] = frozenset(
         "c:perf",
         "c:security",
         "c:auth",
+        "c:budget",
+        "c:approval",
+        "c:defect",
     }
 )
 
 
-def _extract_concept_tags(text: str) -> set[str]:
+@lru_cache(maxsize=4096)
+def _extract_concept_tags_cached(text: str) -> frozenset[str]:
     norm = _E_REF_TOKEN_RE.sub(
         " ", _E_REF_BRACKET_GROUP_RE.sub(" ", unicodedata.normalize("NFKC", str(text or "")))
     )
@@ -1740,7 +1919,11 @@ def _extract_concept_tags(text: str) -> set[str]:
     for tag, pattern in _COMPILED_CONCEPTS:
         if pattern.search(norm):
             tags.add(tag)
-    return tags
+    return frozenset(tags)
+
+
+def _extract_concept_tags(text: str) -> set[str]:
+    return set(_extract_concept_tags_cached(text))
 
 
 def _extract_named_entities(text: str) -> set[tuple[str, str]]:
@@ -1768,13 +1951,469 @@ def _extract_named_entities(text: str) -> set[tuple[str, str]]:
     return entities
 
 
-def _extract_domain_terms(
-    text: str,
+_QUALIFIER_FACET_PATTERNS: tuple[tuple[str, str, re.Pattern[str]], ...] = (
+    ("time_of_day", "morning", re.compile(r"(?:上午|早晨|早上|清晨|\bmorning\b)", re.IGNORECASE)),
+    ("time_of_day", "noon", re.compile(r"(?:中午|午间|正午|\bnoon\b|\bmidday\b)", re.IGNORECASE)),
+    ("time_of_day", "afternoon", re.compile(r"(?:下午|午后|\bafternoon\b)", re.IGNORECASE)),
+    ("time_of_day", "night", re.compile(r"(?:晚上|傍晚|夜间|夜晚|\bevening\b|\bnight\b)", re.IGNORECASE)),
+    ("half_year", "h1", re.compile(r"(?:上半年|\bh1\b)", re.IGNORECASE)),
+    ("half_year", "h2", re.compile(r"(?:下半年|\bh2\b)", re.IGNORECASE)),
+    ("quarter", "q1", re.compile(r"(?:第一季度|一季度|\bq1\b)", re.IGNORECASE)),
+    ("quarter", "q2", re.compile(r"(?:第二季度|二季度|\bq2\b)", re.IGNORECASE)),
+    ("quarter", "q3", re.compile(r"(?:第三季度|三季度|\bq3\b)", re.IGNORECASE)),
+    ("quarter", "q4", re.compile(r"(?:第四季度|四季度|\bq4\b)", re.IGNORECASE)),
+    ("exp_role", "treatment", re.compile(r"(?:实验组|\btreatment\b)", re.IGNORECASE)),
+    ("exp_role", "control", re.compile(r"(?:对照组|\bcontrol\b)", re.IGNORECASE)),
+    ("location_shade", "shade", re.compile(r"(?:树荫|遮阴|\bshade\b)", re.IGNORECASE)),
+    ("location_shade", "sun", re.compile(r"(?:日照|暴晒|\bsunlit\b)", re.IGNORECASE)),
+)
+_GROUP_LABEL_FACET_RE = re.compile(
+    r"(?<![A-Za-z0-9])([A-Za-z])\s*组|\bgroup\s+([A-Za-z])\b",
+    re.IGNORECASE,
+)
+_SHARED_GROUP_LIST_FACET_RE = re.compile(
+    r"(?<![A-Za-z0-9])([A-Za-z](?:\s*[、，,和与及]\s*[A-Za-z])+)\s*(?:[一二两三四五六七八九十\d]+\s*)?组"
+)
+_CLOCK_PERIOD_RE = re.compile(
+    r"(?P<period>上午|早上|早晨|清晨|凌晨|中午|午间|正午|下午|午后|傍晚|晚上|夜间|夜晚)\s*"
+    r"(?:(?P<chour>\d{1,2})\s*[:：]\s*(?P<cmin>\d{2})"
+    r"|(?P<hour>\d{1,2}|[零〇一二两三四五六七八九十]{1,3})\s*(?:点|(?<!小)时)"
+    r"(?P<suffix>钟|整|半|(?:[零〇一二两三四五六七八九十]{1,3}|\d{1,2})\s*分|[一三]刻)?)"
+)
+_CLOCK_NON_TIME_FOLLOW_PAT = (
+    r"原因|建议|说明|总结|结论|要求|问题|意见|理由|体会|区别|差异|优势|特点|特征|要素|原则|标准|条件|步骤|方面|个|项|条|\d|\."
+)
+_CLOCK_STANDALONE_ZH_RE = re.compile(
+    r"(?<![A-Za-z0-9./#第零〇一二两三四五六七八九十百千万亿小数百分])"
+    r"(?:"
+    r"(?P<hour_sfx>\d{1,2}|[零〇一二两三四五六七八九十]{1,3})\s*点(?P<suffix>钟|整|半|(?:[零〇一二两三四五六七八九十]{1,3}|\d{1,2})\s*分|[一三]刻)"
+    rf"|(?P<hour_bare>(?:1\d|2[0-3]|[0-9])|二十[零〇一二三四]?|十[一二三四五六七八九]?|[四五六七八九零〇])\s*点(?!{_CLOCK_NON_TIME_FOLLOW_PAT})"
+    r")"
+)
+_CLOCK_EN_RE = re.compile(
+    r"\b(?P<hour>1[0-2]|0?[1-9]|2[0-3]|0)(?::(?P<min>[0-5]\d))?\s*(?P<ampm>a\.?m\.?|p\.?m\.?|o'clock)\b",
+    re.IGNORECASE,
+)
+
+
+def _parse_clock_int(raw: str) -> int | None:
+    s = str(raw or "").strip()
+    if not s:
+        return None
+    if re.fullmatch(r"\d{1,2}", s):
+        return int(s)
+    val = _chinese_numeral_to_decimal(s)
+    return int(val) if val is not None else None
+
+
+def _parse_clock_suffix_minutes(suffix: str | None) -> int | None:
+    s = str(suffix or "").strip()
+    if not s or s in {"钟", "整"}:
+        return 0
+    if s == "半":
+        return 30
+    if s == "一刻":
+        return 15
+    if s == "三刻":
+        return 45
+    if s.endswith("分"):
+        num = _parse_clock_int(s[:-1].strip())
+        return num if (num is not None and 0 <= num <= 59) else None
+    return None
+
+
+def _canonicalize_clock_hhmm(hour: int, minute: int, period: str = "") -> str | None:
+    if not (0 <= hour <= 24) or not (0 <= minute <= 59) or (hour == 24 and minute > 0):
+        return None
+    if hour == 24:
+        hour = 0
+    p = period.strip().lower()
+    if p in {"下午", "午后", "傍晚", "晚上", "夜间", "夜晚", "pm", "p.m.", "p.m"} and 1 <= hour <= 11:
+        hour += 12
+    elif p in {"中午", "午间", "正午"} and 1 <= hour <= 3:
+        hour += 12
+    elif p in {"凌晨", "am", "a.m.", "a.m"} and hour == 12:
+        hour = 0
+    return f"{hour:02d}:{minute:02d}"
+
+
+def _extract_clock_times_with_spans(text: str) -> list[tuple[int, int, str]]:
+    """Extract canonical ``HH:MM`` clock timestamps with non-overlapping character spans."""
+    raw = str(text or "")
+    if not raw:
+        return []
+    hits: list[tuple[int, int, str]] = []
+
+    def _overlaps(s_idx: int, e_idx: int) -> bool:
+        return any(s_idx < hs_e and e_idx > hs_s for hs_s, hs_e, _ in hits)
+
+    for m in _CLOCK_PERIOD_RE.finditer(raw):
+        period = m.group("period") or ""
+        if m.group("chour") is not None:
+            h_val = _parse_clock_int(m.group("chour"))
+            min_val = _parse_clock_int(m.group("cmin"))
+        else:
+            h_val = _parse_clock_int(m.group("hour") or "")
+            min_val = _parse_clock_suffix_minutes(m.group("suffix"))
+        if h_val is None or min_val is None:
+            continue
+        hhmm = _canonicalize_clock_hhmm(h_val, min_val, period)
+        if hhmm is not None:
+            hits.append((m.start(), m.end(), hhmm))
+
+    for m in _CLOCK_STANDALONE_ZH_RE.finditer(raw):
+        if _overlaps(m.start(), m.end()):
+            continue
+        if m.group("hour_sfx") is not None:
+            h_val = _parse_clock_int(m.group("hour_sfx"))
+            min_val = _parse_clock_suffix_minutes(m.group("suffix"))
+        else:
+            h_val = _parse_clock_int(m.group("hour_bare") or "")
+            min_val = 0
+        if h_val is None or min_val is None:
+            continue
+        hhmm = _canonicalize_clock_hhmm(h_val, min_val, "")
+        if hhmm is not None:
+            hits.append((m.start(), m.end(), hhmm))
+
+    for m in _CLOCK_EN_RE.finditer(raw):
+        if _overlaps(m.start(), m.end()):
+            continue
+        h_val = _parse_clock_int(m.group("hour") or "")
+        min_val = _parse_clock_int(m.group("min")) if m.group("min") is not None else 0
+        if h_val is None or min_val is None:
+            continue
+        hhmm = _canonicalize_clock_hhmm(h_val, min_val, m.group("ampm") or "")
+        if hhmm is not None:
+            hits.append((m.start(), m.end(), hhmm))
+
+    hits.sort(key=lambda item: item[0])
+    return hits
+
+
+@lru_cache(maxsize=4096)
+def _extract_qualifier_facets_cached(text: str) -> frozenset[tuple[str, str]]:
+    """Extract mutually-exclusive slot-qualifier facets (e.g. time_of_day, clock_time, group_label, shade/sun)."""
+    cleaned = _E_REF_TOKEN_RE.sub(
+        " ",
+        _E_REF_BRACKET_GROUP_RE.sub(
+            " ", unicodedata.normalize("NFKC", str(text or ""))
+        ),
+    )
+    facets: set[tuple[str, str]] = set()
+    for kind, val, pat in _QUALIFIER_FACET_PATTERNS:
+        if pat.search(cleaned):
+            facets.add((kind, val))
+    for _cs, _ce, hhmm in _extract_clock_times_with_spans(cleaned):
+        facets.add(("clock_time", hhmm))
+    for m in _GROUP_LABEL_FACET_RE.finditer(cleaned):
+        letter = (m.group(1) or m.group(2) or "").strip().lower()
+        if letter:
+            facets.add(("group_label", letter))
+    for m_list in _SHARED_GROUP_LIST_FACET_RE.finditer(cleaned):
+        for letter in re.findall(r"[A-Za-z]", m_list.group(1)):
+            facets.add(("group_label", letter.lower()))
+    return frozenset(facets)
+
+
+def _extract_qualifier_facets(text: str) -> set[tuple[str, str]]:
+    """Extract mutually-exclusive slot-qualifier facets (e.g. time_of_day, clock_time, group_label, shade/sun)."""
+    return set(_extract_qualifier_facets_cached(text))
+
+
+def _extract_primary_claim_qualifier_facets(text: str) -> set[tuple[str, str]]:
+    """Extract slot-qualifier facets while ignoring comparative baseline-period clauses (e.g. `较上午`)."""
+    full = _extract_qualifier_facets(text)
+    if len({v for k, v in full if k == "time_of_day"}) < 2:
+        return full
+    norm = unicodedata.normalize("NFKC", str(text or ""))
+    stripped = _BASELINE_PERIOD_REF_RE.sub(" ", norm)
+    if stripped == norm:
+        return full
+    reduced = _extract_qualifier_facets(stripped)
+    if any(k == "time_of_day" for k, _ in reduced):
+        return reduced
+    return full
+
+
+def _qualifier_facets_conflict(
+    claim_facets: set[tuple[str, str]],
+    frag: str,
+    parent_sentence: str | None = None,
+    parent_excerpt: str | None = None,
     *,
+    allow_multi_period_summary: bool = False,
+) -> bool:
+    """Reject claims whose slot qualifiers disagree with the fragment or excerpt context."""
+    if not claim_facets:
+        return False
+    frag_facets = _extract_qualifier_facets(frag)
+    context_facets: set[tuple[str, str]] = set()
+    for ctx in (parent_sentence, parent_excerpt):
+        if ctx and ctx != frag:
+            context_facets |= _extract_qualifier_facets(ctx)
+    has_multi_period_marker = False
+    if (
+        allow_multi_period_summary
+        and len({v for k, v in claim_facets if k == "time_of_day"}) >= 2
+    ):
+        ctx_for_summary = parent_sentence if parent_sentence is not None else frag
+        has_multi_period_marker = any(
+            ("时段" in seg or "配对" in seg)
+            and not any(
+                ek == "time_of_day" for ek, _ in _extract_qualifier_facets(seg)
+            )
+            for seg in (
+                [
+                    s.strip()
+                    for s in re.split(r"[。！？!?；;\n]+", ctx_for_summary)
+                    if s.strip()
+                ]
+                or [ctx_for_summary]
+            )
+        )
+    for kind, val in claim_facets:
+        frag_vals = {ev_val for ek, ev_val in frag_facets if ek == kind}
+        if kind == "clock_time":
+            ev_clock_vals = frag_vals | {
+                ev_val for ek, ev_val in context_facets if ek == "clock_time"
+            }
+            if val not in ev_clock_vals:
+                return True
+            continue
+        if (
+            kind == "time_of_day"
+            and has_multi_period_marker
+            and (not frag_vals or parent_sentence is None)
+        ):
+            continue
+        if frag_vals:
+            if val not in frag_vals:
+                return True
+            continue
+        ctx_vals = {ev_val for ek, ev_val in context_facets if ek == kind}
+        if ctx_vals and val not in ctx_vals:
+            return True
+    return False
+
+
+_UNPUNCTUATED_MULTI_FACT_PATTERNS: tuple[re.Pattern[str], ...] = (
+    _PCT_RE,
+    _CUR_SYMBOL_RE,
+    _CUR_SUFFIX_RE,
+    _ARABIC_WITH_MEASURE_RE,
+    _ARABIC_WITH_UNIT_RE,
+    _CN_COUNTED_RE,
+)
+
+
+def _split_unpunctuated_multi_fact_spans(
+    text: str,
+) -> tuple[list[tuple[str, list[_TypedFact]]], list[str]]:
+    """Split a single unpunctuated clause with multiple quantitative facts at fact boundaries."""
+    raw = str(text or "").strip()
+    if not raw:
+        return [], []
+    raw_spans: list[tuple[int, int]] = []
+    for pat in _UNPUNCTUATED_MULTI_FACT_PATTERNS:
+        for m in pat.finditer(raw):
+            s_idx, e_idx = m.start(), m.end()
+            while e_idx < len(raw) and raw[e_idx] in {"）", ")"}:
+                e_idx += 1
+            raw_spans.append((s_idx, e_idx))
+    if len(raw_spans) < 2:
+        return [], []
+    raw_spans.sort(key=lambda item: (item[0], -(item[1] - item[0])))
+    merged_spans: list[tuple[int, int]] = []
+    for s_idx, e_idx in raw_spans:
+        if not merged_spans or s_idx >= merged_spans[-1][1]:
+            merged_spans.append((s_idx, e_idx))
+        elif e_idx > merged_spans[-1][1] and s_idx < merged_spans[-1][1]:
+            merged_spans[-1] = (merged_spans[-1][0], e_idx)
+    if len(merged_spans) < 2:
+        return [], []
+    groups: list[tuple[str, list[_TypedFact]]] = []
+    cursor = 0
+    for _s_idx, e_idx in merged_spans:
+        chunk = raw[cursor:e_idx].strip()
+        cursor = e_idx
+        if chunk:
+            chunk_facts = _extract_typed_facts(chunk, is_claim=True)
+            if chunk_facts:
+                groups.append((chunk, chunk_facts))
+    if len(groups) < 2:
+        return [], []
+    tail = raw[cursor:].strip()
+    trailing: list[str] = [tail] if tail and not _extract_typed_facts(tail, is_claim=True) else []
+    return groups, trailing
+
+
+_PARALLEL_MAPPING_RE = re.compile(
+    r"(?:分别|依次|各自)\s*(?:为|是|达|达到|记录为?|测得为?|测得|相差|差值?为?|占|有)?|\brespectively\b",
+    re.IGNORECASE,
+)
+_PARALLEL_SUBJECT_SPLIT_RE = re.compile(
+    r"[、，,]|\s*(?:和|与|以及|及|\band\b)\s*",
+    re.IGNORECASE,
+)
+_PARALLEL_RHS_SPLIT_RE = re.compile(
+    r"[、，；;]|,(?!\d{3}(?:\D|$))|(?<=[°℃%0-9a-zA-Z）)])\s*(?:和|与|以及|及|\band\b)\s*",
+    re.IGNORECASE,
+)
+_PARALLEL_METRIC_SUFFIX_RE = re.compile(
+    r"^(.+?)(表面温差|表面温度|温差|温度|气温|读数|数值|营收|收入|利润|毛利|成本|售价|价格|占比|增速)$"
+)
+_STANDALONE_CLAUSE_COMMA_LOOKAHEAD_RE = re.compile(
+    r"[，,]\s*(?=[^，,]{2,16}(?:温差|温度|读数|营收|收入|利润|成本|售价|价格|为|是|达|达到))"
+)
+_SHARED_TRAILING_UNIT_RE = re.compile(
+    rf"^(?:[-+−]|负)?\s*\d+(?:,\d{{3}})*(?:\.\d+)?\s*(?P<unit>%|[万亿kKmMbB]?\s*(?:{_MEASURE_UNIT_PAT}|美元|人民币|港币|港元|欧元|英镑|块钱|元|USD|CNY|RMB|EUR|GBP|HKD|{_CN_UNIT_PAT}|(?:{_EN_UNIT_PAT})\b))\s*$",
+    re.IGNORECASE,
+)
+_BARE_NUMBER_ONLY_RE = re.compile(r"^(?:[-+−]|负)?\s*\d+(?:,\d{3})*(?:\.\d+)?$")
+
+
+def _decompose_parallel_respectively_clause(
+    text: str,
+) -> tuple[bool, list[tuple[str, list[_TypedFact]]], list[str], set[str]]:
+    """Pair LHS subjects and RHS values 1-to-1 for parallel enumerations (`分别` / `respectively`).
+
+    Returns ``(is_strict_parallel, paired_fact_groups, trailing_non_fact_parts, promoted_bare_values)``.
+    When ``is_strict_parallel`` is True and ``paired_fact_groups`` is empty (e.g. length mismatch),
+    the caller must fail closed rather than falling back to unordered `、` splitting.
+    """
+    raw = str(text or "").strip()
+    if not raw:
+        return False, [], [], set()
+    m_map = _PARALLEL_MAPPING_RE.search(raw)
+    if m_map is None:
+        return False, [], [], set()
+
+    is_english_respectively = m_map.group(0).strip().lower() == "respectively"
+    if is_english_respectively:
+        verb_match = re.search(
+            r"\b(?:were|are|was|is|measured|recorded|reached)\b",
+            raw[: m_map.start()],
+            re.IGNORECASE,
+        )
+        if verb_match is None:
+            return False, [], [], set()
+        lhs_raw = raw[: verb_match.start()].strip()
+        rhs_raw = raw[verb_match.end() : m_map.start()].strip()
+        after_raw = raw[m_map.end() :].strip(" ,，.")
+    else:
+        lhs_raw = raw[: m_map.start()].strip()
+        rhs_raw = raw[m_map.end() :].lstrip(" ：:").strip()
+        after_raw = ""
+
+    rhs_chunks = [p.strip() for p in _PARALLEL_RHS_SPLIT_RE.split(rhs_raw) if p and p.strip()]
+    rhs_fact_chunks: list[tuple[str, list[_TypedFact]]] = []
+    trailing_non_fact: list[str] = []
+    seen_trailing_non_fact = False
+    for chunk in rhs_chunks:
+        c_facts = _extract_typed_facts(chunk, is_claim=True)
+        if c_facts and not seen_trailing_non_fact:
+            rhs_fact_chunks.append((chunk, c_facts))
+        else:
+            seen_trailing_non_fact = True
+            trailing_non_fact.append(chunk)
+    if after_raw:
+        if _extract_typed_facts(after_raw, is_claim=True):
+            return True, [], [], set()
+        trailing_non_fact.append(after_raw)
+
+    lhs_clean = _LEADING_FRAMING_CLAUSE_RE.sub("", lhs_raw)
+    lhs_clean = _CITATION_FRAMING_LEADIN_RE.sub("", lhs_clean).strip()
+    lhs_clean = re.sub(
+        r"^(?:在|于|对于|关于|其中)\s*", "", lhs_clean
+    ).strip()
+
+    lhs_parts = [p.strip() for p in _PARALLEL_SUBJECT_SPLIT_RE.split(lhs_clean) if p and p.strip()]
+    shared_prefix = ""
+    prefix_non_fact: list[str] = []
+    if len(lhs_parts) > len(rhs_fact_chunks) >= 2 and re.search(r"[，,]", lhs_clean):
+        comma_segs = [s.strip() for s in re.split(r"[，,]+", lhs_clean) if s.strip()]
+        for k in range(1, len(comma_segs)):
+            cand_prefix_segs = comma_segs[:k]
+            cand_body = "，".join(comma_segs[k:]).strip()
+            if any(_extract_typed_facts(seg, is_claim=True) for seg in cand_prefix_segs):
+                break
+            cand_parts = [
+                p.strip() for p in _PARALLEL_SUBJECT_SPLIT_RE.split(cand_body) if p and p.strip()
+            ]
+            if len(cand_parts) == len(rhs_fact_chunks):
+                prefix_str = " ".join(cand_prefix_segs).strip()
+                prefix_facet_kinds = {fk for fk, _ in _extract_qualifier_facets(prefix_str)}
+                body_facet_kinds = {fk for fk, _ in _extract_qualifier_facets(cand_body)}
+                if not (prefix_facet_kinds & body_facet_kinds):
+                    shared_prefix = prefix_str
+                    prefix_non_fact = list(cand_prefix_segs)
+                    lhs_parts = cand_parts
+                    break
+
+    if len(lhs_parts) < 2:
+        return False, [], [], set()
+
+    # Extract shared metric suffix from the trailing LHS item (e.g. "午间的温差" or "午间温差")
+    shared_suffix = ""
+    last_lhs = lhs_parts[-1]
+    de_match = re.match(r"^(.+?)的(.+)$", last_lhs)
+    if de_match is not None and _extract_qualifier_facets(de_match.group(1)):
+        lhs_parts[-1] = de_match.group(1).strip()
+        shared_suffix = de_match.group(2).strip()
+    else:
+        suf_match = _PARALLEL_METRIC_SUFFIX_RE.match(last_lhs)
+        if suf_match is not None and _extract_qualifier_facets(suf_match.group(1)):
+            lhs_parts[-1] = suf_match.group(1).strip()
+            shared_suffix = suf_match.group(2).strip()
+
+    if len(lhs_parts) != len(rhs_fact_chunks):
+        return True, [], [], set()
+
+    shared_trailing_unit = ""
+    last_val_txt, last_val_facts = rhs_fact_chunks[-1]
+    if len(last_val_facts) == 1 and last_val_facts[0].kind in {"measure", "pct", "cur", "count"}:
+        m_unit = _SHARED_TRAILING_UNIT_RE.match(last_val_txt.strip())
+        if m_unit is not None:
+            shared_trailing_unit = m_unit.group("unit").strip()
+
+    promoted_bare_values: set[str] = set()
+    paired_groups: list[tuple[str, list[_TypedFact]]] = []
+    for idx_pair, (subj, (val_txt, val_facts)) in enumerate(
+        zip(lhs_parts, rhs_fact_chunks, strict=True)
+    ):
+        effective_val = val_txt
+        if (
+            shared_trailing_unit
+            and idx_pair < len(rhs_fact_chunks) - 1
+            and len(val_facts) == 1
+            and val_facts[0].kind == "bare"
+            and _BARE_NUMBER_ONLY_RE.match(val_txt.strip())
+        ):
+            joiner = (
+                " "
+                if (shared_trailing_unit[0].isascii() and shared_trailing_unit[0].isalpha())
+                else ""
+            )
+            effective_val = f"{val_txt.strip()}{joiner}{shared_trailing_unit}"
+            promoted_bare_values.add(val_facts[0].value)
+        synth = " ".join(
+            p for p in (shared_prefix, subj, shared_suffix, effective_val) if p
+        ).strip()
+        synth_facts = _extract_typed_facts(synth, is_claim=True)
+        if not synth_facts:
+            return True, [], [], set()
+        paired_groups.append((synth, synth_facts))
+    return True, paired_groups, prefix_non_fact + trailing_non_fact, promoted_bare_values
+
+
+@lru_cache(maxsize=4096)
+def _extract_domain_terms_cached(
+    text: str,
     include_metric_nouns: bool = False,
     strip_meta: bool = False,
     strip_glue: bool = False,
-) -> set[str]:
+) -> frozenset[str]:
     norm = _normalize_anchor_text(text)
     if strip_meta:
         norm = _META_STUB_WORDS_ZH_RE.sub(" ", norm)
@@ -1794,10 +2433,25 @@ def _extract_domain_terms(
             bg = run[i : i + 2]
             if bg not in stops:
                 terms.add(bg)
-    return terms
+    return frozenset(terms)
 
 
-def _extract_subject_metric_anchors(text: str) -> set[str]:
+def _extract_domain_terms(
+    text: str,
+    *,
+    include_metric_nouns: bool = False,
+    strip_meta: bool = False,
+    strip_glue: bool = False,
+) -> set[str]:
+    return set(
+        _extract_domain_terms_cached(
+            text, include_metric_nouns, strip_meta, strip_glue
+        )
+    )
+
+
+@lru_cache(maxsize=4096)
+def _extract_subject_metric_anchors_cached(text: str) -> frozenset[str]:
     """Extract distinguishing subject/entity/metric words (e.g. 甲公司, 乙公司, 收入, 利润, 型号)."""
     norm = _normalize_anchor_text(text)
     norm = _DATE_YMD_RE.sub(" ", norm)
@@ -1825,7 +2479,12 @@ def _extract_subject_metric_anchors(text: str) -> set[str]:
             bg = run[i : i + 2]
             if bg not in anchor_stops:
                 anchors.add(bg)
-    return anchors
+    return frozenset(anchors)
+
+
+def _extract_subject_metric_anchors(text: str) -> set[str]:
+    """Extract distinguishing subject/entity/metric words (e.g. 甲公司, 乙公司, 收入, 利润, 型号)."""
+    return set(_extract_subject_metric_anchors_cached(text))
 
 
 def _polarity_content_terms(text: str) -> set[str]:
@@ -1964,10 +2623,21 @@ def _atomic_fragment_supports_facts(
     claim_anchors: set[str],
     claim_concepts: set[str],
     claim_entities: set[tuple[str, str]],
+    claim_facets: set[tuple[str, str]] | None = None,
     all_ev_anchors: set[str],
     frag: str,
     parent_sentence: str | None = None,
+    parent_excerpt: str | None = None,
+    allow_multi_period_summary: bool = False,
 ) -> bool:
+    if claim_facets and _qualifier_facets_conflict(
+        claim_facets,
+        frag,
+        parent_sentence,
+        parent_excerpt,
+        allow_multi_period_summary=allow_multi_period_summary,
+    ):
+        return False
     if _atomic_sentence_supports_claim(
         claim_facts=claim_facts,
         claim_trend=claim_trend,
@@ -1979,11 +2649,15 @@ def _atomic_fragment_supports_facts(
         ev_sent=frag,
     ):
         return True
-    if not parent_sentence or parent_sentence == frag:
+    has_parent_context = bool(
+        (parent_sentence and parent_sentence != frag)
+        or (parent_excerpt and parent_excerpt != frag)
+    )
+    if not has_parent_context:
         return False
-    # Allow shared sentence-level context anchors/concepts (e.g. "上午...，两者相差 8°C")
+    # Allow shared sentence/excerpt context anchors/concepts (e.g. "上午十点...气温...。两处相差 8°C。")
     # ONLY when all typed facts and polarity/entity/anchor checks strictly pass on `frag` itself
-    # and the parent sentence introduces no conflicting named entity.
+    # and the parent sentence/excerpt introduces no conflicting named entity.
     ev_facts = _extract_typed_facts(frag, is_claim=False)
     for cf in claim_facts:
         if not _fact_matches_in_sentence(cf, ev_facts):
@@ -1997,7 +2671,7 @@ def _atomic_fragment_supports_facts(
     if (claim_trend is None) != (ev_trend is None) and claim_neg != ev_neg:
         return False
     ev_entities = _extract_named_entities(frag)
-    parent_entities = _extract_named_entities(parent_sentence)
+    parent_entities = _extract_named_entities(parent_sentence) if parent_sentence else set()
     for kind, ident in claim_entities:
         if (kind, ident) not in ev_entities:
             if any(ek == kind and ei != ident for ek, ei in ev_entities | parent_entities):
@@ -2006,6 +2680,14 @@ def _atomic_fragment_supports_facts(
         return False
     ev_anchors = _extract_subject_metric_anchors(frag)
     ev_concepts = _extract_concept_tags(frag)
+    claim_support = claim_anchors | claim_concepts
+    if parent_sentence and not (claim_support & (ev_anchors | ev_concepts)):
+        parent_trend = _extract_trend_direction(parent_sentence)
+        if claim_trend is not None and parent_trend is not None and claim_trend != parent_trend:
+            return False
+        parent_neg = _has_explicit_negation(parent_sentence)
+        if claim_trend is None and parent_trend is None and claim_neg != parent_neg:
+            return False
     if claim_anchors:
         missing_in_sent = claim_anchors - ev_anchors
         extra_in_sent = ev_anchors - claim_anchors
@@ -2026,27 +2708,254 @@ def _atomic_fragment_supports_facts(
         if unseen_named_claim and named_ev:
             return False
     claim_support = claim_anchors | claim_concepts
-    parent_support = (
-        ev_anchors
-        | ev_concepts
-        | _extract_subject_metric_anchors(parent_sentence)
-        | _extract_concept_tags(parent_sentence)
-    )
+    parent_support = set(ev_anchors) | set(ev_concepts)
+    if parent_sentence:
+        parent_support |= _extract_subject_metric_anchors(parent_sentence)
+        parent_support |= _extract_concept_tags(parent_sentence)
+    if parent_excerpt and parent_excerpt != parent_sentence:
+        excerpt_entities = _extract_named_entities(parent_excerpt)
+        excerpt_has_conflict = bool(
+            claim_entities
+            and any(
+                ek == kind and ei != ident
+                for kind, ident in claim_entities
+                for ek, ei in excerpt_entities
+            )
+        )
+        if not excerpt_has_conflict:
+            parent_support |= _extract_concept_tags(parent_excerpt)
+            if not excerpt_entities or not (excerpt_entities - (ev_entities | parent_entities)):
+                parent_support |= _extract_subject_metric_anchors(parent_excerpt)
     return not (claim_support and parent_support and not (claim_support & parent_support))
 
 
 _LEADING_CONNECTOR_STRIP_RE = re.compile(
-    r"^(?:并且|而且|同时|从而|因此|所以|进而|并|且|而|但|不过|另外|此外|以及|\b(?:and|while|but|also)\b)\s*",
+    r"^(?:并且|而且|同时|从而|因此|所以|进而|并|也|还|更|又|且|而|但|不过|另外|此外|以及|\b(?:and|while|but|also)\b)\s*",
     re.IGNORECASE,
 )
 _COORDINATED_TAIL_SPLIT_RE = re.compile(
-    r"(?:并且|而且|同时|从而|因此|所以|进而|\s+并(?=[\u4e00-\u9fff])|(?<=[°℃%0-9a-zA-Z])并(?=[\u4e00-\u9fff])|\band\s+(?:also\s+)?(?:confirm|prove|show|reduce|cause|approve)|\b(?:confirming|proving)\b)",
+    r"(?:并且|而且|同时|从而|因此|所以|进而|\s+(?:并|也|还|更|又|且|而|但)(?=[\u4e00-\u9fff])|(?<=[°℃%0-9a-zA-Z])(?:并|也|还|更|又|且|而|但)(?=[\u4e00-\u9fff])|\band\s+(?:also\s+)?(?:confirm|prove|show|reduce|cause|approve)|\b(?:confirming|proving)\b)",
     re.IGNORECASE,
 )
 _CAUSAL_EXTRAPOLATION_CLAIM_RE = re.compile(
-    r"(?:证实|证明|说明|导致|引起|治愈|批准|拨款|预算|死亡率?|疗效|药物|\b(?:proves?|proved|proving|confirms?|confirmed|confirming|causes?|caused|cures?|approved)\b)",
+    r"(?:证实|证明|说明|表明|显示|意味着|导致|引起|引发|治愈|批准|拨款|预算|死亡率?|疗效|药物|\b(?:proves?|proved|proving|confirms?|confirmed|confirming|causes?|caused|cures?|approved)\b)",
     re.IGNORECASE,
 )
+_HARD_EXTRAPOLATION_CLAIM_RE = re.compile(
+    r"(?:证实|证明|意味着|导致|引起|引发|治愈|批准|拨款|预算|死亡率?|疗效|药物|\b(?:proves?|proved|proving|confirms?|confirmed|confirming|causes?|caused|cures?|approved)\b)",
+    re.IGNORECASE,
+)
+_EXTRAPOLATION_VERB_SPLIT_RE = re.compile(
+    r"(?:证实|证明|意味着|导致|引起|引发|表明|显示|说明|\b(?:proves?|proved|proving|confirms?|confirmed|confirming|causes?|caused|cures?|approved)\b)",
+    re.IGNORECASE,
+)
+_RESIDUAL_ZH_NEUTRAL_RE = re.compile(
+    r"(?:但是|不过|然而|而且|并且|以及|或者|还是|因为|所以|因此|虽然|如果|即使|只能|只能说|仅能|不能|无法|没有|并未|尚未|已经|目前|现在|当前|同时|另外|此外|其中|包括|关于|对于|根据|基于|按照|分别|两者|两处|两地|之间|相差|差异|差值|指出|提到|认为|表示|以上|以下|左右|大约|超过|多于|少于|容易|往往|通常|一般|比较|较为|足够|很|非常|仍然|依然|一直|继续|同一|对比|相比|扩大|缩小|变化|增幅|降幅|依据|源自|源于|来自|复测|数据|结果|测定|测温|对应|为|是|有|在|于|到|达|约|共|计|与|和|及|的|了|着|过|并|也|还|更|又|能|可|会|被|将|把|该|此|其|这|那|各|均|仅|只)"
+)
+_CONCEPT_COVERAGE_TERMS: dict[str, tuple[str, ...]] = {
+    "c:revenue": ("营收", "收入"),
+    "c:profit": ("利润", "盈利", "毛利"),
+    "c:cost": ("成本", "费用", "开销"),
+    "c:price": ("售价", "价格", "单价", "客单价"),
+    "c:temp": ("温度", "温差", "气温", "摄氏", "温度差"),
+    "c:perf": ("性能", "提速", "吞吐", "延迟"),
+    "c:search": ("搜索", "检索", "查询"),
+    "c:index": ("索引",),
+    "c:local": ("本地", "本机", "离线", "单机"),
+    "c:collab": ("协作", "协同", "多人"),
+    "c:realtime": ("实时",),
+    "c:document": ("文档", "文稿", "文本"),
+    "c:ai": ("智能", "模型", "人工"),
+    "c:workflow": ("工作", "流程"),
+    "c:autonomous": ("自主", "自动"),
+    "c:manual": ("人工", "手动"),
+    "c:patent": ("专利",),
+    "c:recovery": ("恢复", "还原"),
+    "c:security": ("安全", "隐私", "脱敏"),
+    "c:auth": ("授权", "登录", "认证"),
+    "c:video": ("视频",),
+    "c:audio": ("音频", "语音"),
+    "c:transcript": ("字幕", "转录"),
+    "c:model": ("模型",),
+    "c:cache": ("缓存",),
+    "c:database": ("数据", "库"),
+    "c:network": ("网络", "代理"),
+}
+
+
+_RESIDUAL_SOURCE_LEADIN_RE = re.compile(
+    r"^(?:(?:上午|午间|中午|本次|此次|现场|复测|该|本|此|当前|现有|上述)?(?:本地)?"
+    r"(?:文稿|文档|原文|材料|资料|笔记|备忘|复测|视频|字幕|记录|内容|证据|数据|观测))"
+    r"(?:明确|直接)?(?:确认|指出|提到|说明|显示|表明|记载|记录|强调|表示)[：:，,\s]*"
+)
+
+
+def _strip_leading_attribution_leadin(
+    text: str, *, strip_connector: bool = False
+) -> str:
+    """Repeatedly strip leading connectors, framing phrases, and dangling citation lead-ins."""
+    cleaned = str(text or "").strip()
+    while cleaned:
+        prev = cleaned
+        if strip_connector:
+            cleaned = _LEADING_CONNECTOR_STRIP_RE.sub("", cleaned).lstrip("，,：:；;、 ").strip()
+        cleaned = _LEADING_FRAMING_CLAUSE_RE.sub("", cleaned).lstrip("，,：:；;、 ").strip()
+        cleaned = _CITATION_FRAMING_LEADIN_RE.sub("", cleaned).lstrip("，,：:；;、 ").strip()
+        cleaned = _RESIDUAL_SOURCE_LEADIN_RE.sub("", cleaned).lstrip("，,：:；;、 ").strip()
+        cleaned = _BARE_ATTRIBUTION_LEADIN_RE.sub("", cleaned).lstrip("，,：:；;、 ").strip()
+        cleaned = _BARE_PREPOSITION_LEADIN_PREFIX_RE.sub("", cleaned).lstrip("，,：:；;、 ").strip()
+        if cleaned == prev:
+            break
+    return cleaned
+
+
+def _has_unsupported_residual_predicate(
+    clean_clause: str,
+    excerpts: Sequence[str],
+    ev_sentences: Sequence[str],
+) -> bool:
+    """Detect piggybacked unsupported predicates attached onto a valid fact clause."""
+    probe = _strip_leading_attribution_leadin(
+        unicodedata.normalize("NFKC", str(clean_clause or "")).strip()
+    )
+    if not probe:
+        return False
+
+    ev_zh_tokens: set[str] = set()
+    ev_en_stems: set[str] = set()
+    ev_concepts: set[str] = set()
+    for s in list(excerpts) + list(ev_sentences):
+        norm_s = _normalize_anchor_text(s)
+        ev_concepts.update(_extract_concept_tags(s))
+        for dom in _extract_domain_terms(
+            s, include_metric_nouns=True, strip_meta=True, strip_glue=True
+        ):
+            ev_zh_tokens.add(dom)
+        for run in re.findall(r"[\u4e00-\u9fff]{2,}", norm_s):
+            ev_zh_tokens.add(run)
+            for i in range(len(run) - 1):
+                ev_zh_tokens.add(run[i : i + 2])
+            for i in range(len(run) - 2):
+                ev_zh_tokens.add(run[i : i + 3])
+        for word in re.findall(r"[a-z]{3,}", norm_s):
+            if word not in _GENERIC_STOPWORDS_EN:
+                ev_en_stems.add(word[:5])
+    for concept in ev_concepts:
+        ev_zh_tokens.update(_CONCEPT_COVERAGE_TERMS.get(concept, ()))
+
+    # Mask typed facts into separators so adjacent unpunctuated residual predicates become isolated
+    masked = probe
+    for pat in (
+        _DATE_YMD_RE,
+        _DATE_MD_RE,
+        _PCT_RE,
+        _CUR_SYMBOL_RE,
+        _CUR_SUFFIX_RE,
+        _HASH_CODE_RE,
+        _YEAR_RE,
+        _ARABIC_WITH_MEASURE_RE,
+        _ARABIC_WITH_UNIT_RE,
+        _ARABIC_BARE_RE,
+        _CN_COUNTED_RE,
+    ):
+        masked = pat.sub(" | ", masked)
+
+    raw_segments: list[str] = []
+    for chunk in re.split(r"[|，,；;。！？!?\n]+", masked):
+        chunk = chunk.strip()
+        if not chunk:
+            continue
+        sub_chunks = [p.strip() for p in _COORDINATED_TAIL_SPLIT_RE.split(chunk) if p and p.strip()]
+        raw_segments.extend(sub_chunks if len(sub_chunks) > 1 else [chunk])
+
+    def _measure_uncovered(text_slice: str) -> tuple[int, int, int, int, int]:
+        norm_slice = _normalize_anchor_text(text_slice)
+        # Neutralize common glue words BEFORE measuring uncovered CJK spans
+        residual_zh_source = _RESIDUAL_ZH_NEUTRAL_RE.sub(" ", norm_slice)
+        residual_zh_source = _META_STUB_WORDS_ZH_RE.sub(" ", residual_zh_source)
+
+        covered_zh = 0
+        uncovered_zh = 0
+        max_uncovered_span = 0
+        for run in re.findall(r"[\u4e00-\u9fff]{2,}", residual_zh_source):
+            n = len(run)
+            covered = [False] * n
+            for i in range(n):
+                for span in (2, 3, 4):
+                    if i + span <= n and run[i : i + span] in ev_zh_tokens:
+                        for k in range(i, i + span):
+                            covered[k] = True
+            cur_span = 0
+            for flag in covered:
+                if not flag:
+                    uncovered_zh += 1
+                    cur_span += 1
+                    if cur_span > max_uncovered_span:
+                        max_uncovered_span = cur_span
+                else:
+                    covered_zh += 1
+                    cur_span = 0
+
+        en_words_all = [
+            w[:5]
+            for w in re.findall(r"[a-z]{3,}", norm_slice)
+            if w not in _GENERIC_STOPWORDS_EN
+        ]
+        total_en_words = len(en_words_all)
+        seg_en_words = [w for w in en_words_all if w not in ev_en_stems]
+        return covered_zh, uncovered_zh, max_uncovered_span, len(seg_en_words), total_en_words
+
+    for seg in raw_segments:
+        cleaned_seg = _strip_leading_attribution_leadin(seg, strip_connector=True)
+        if not cleaned_seg:
+            continue
+        if _LEADING_FRAMING_CLAUSE_RE.search(cleaned_seg) or _CITATION_FRAMING_LEADIN_RE.search(cleaned_seg):
+            continue
+        has_extrapolation = bool(_CAUSAL_EXTRAPOLATION_CLAIM_RE.search(cleaned_seg))
+        seg_neg = _has_explicit_negation(cleaned_seg)
+        covered_zh, uncovered_zh, max_uncovered_span, uncovered_en, total_en_words = _measure_uncovered(
+            cleaned_seg
+        )
+        uncovered_ratio = uncovered_zh / max(1, covered_zh + uncovered_zh)
+        en_uncovered_ratio = uncovered_en / max(1, total_en_words)
+
+        if has_extrapolation:
+            if not seg_neg:
+                if (uncovered_zh >= 3 and uncovered_ratio >= 0.50) or (
+                    uncovered_en >= 2 and en_uncovered_ratio >= 0.50
+                ):
+                    return True
+            elif (covered_zh == 0 and uncovered_zh >= 3) or (
+                total_en_words >= 2 and uncovered_en == total_en_words
+            ):
+                return True
+            m_verb = _EXTRAPOLATION_VERB_SPLIT_RE.search(cleaned_seg)
+            if m_verb is not None and m_verb.start() > 0:
+                tail_slice = cleaned_seg[m_verb.start() :]
+                t_cov, t_unc, _t_span, t_en_unc, t_en_tot = _measure_uncovered(tail_slice)
+                t_zh_ratio = t_unc / max(1, t_cov + t_unc)
+                t_en_ratio = t_en_unc / max(1, t_en_tot)
+                if not seg_neg:
+                    if _HARD_EXTRAPOLATION_CLAIM_RE.search(tail_slice):
+                        if (t_unc >= 3 and t_zh_ratio >= 0.50) or (
+                            t_en_unc >= 2 and t_en_ratio >= 0.50
+                        ):
+                            return True
+                    elif (t_cov == 0 and t_unc >= 4) or (
+                        t_en_tot >= 3 and t_en_unc == t_en_tot
+                    ):
+                        return True
+                elif (t_cov == 0 and t_unc >= 3) or (
+                    t_en_tot >= 2 and t_en_unc == t_en_tot
+                ):
+                    return True
+        if uncovered_zh >= 4 and max_uncovered_span >= 4 and uncovered_ratio >= 0.60:
+            return True
+        if uncovered_zh >= 5 and covered_zh == 0:
+            return True
+        if uncovered_en >= 3 and en_uncovered_ratio >= 0.65:
+            return True
+    return False
 
 
 def _extract_coordinated_non_fact_tails(sub_text: str) -> list[str]:
@@ -2065,15 +2974,218 @@ def _extract_coordinated_non_fact_tails(sub_text: str) -> list[str]:
     return tails
 
 
+_MAIN_PREDICATE_NEG_RE = re.compile(
+    r"(?:不足以|不构成|不代表|不意味|不存在|不成立|不满足|不符合|不能|无法|不可|不支持|不具备|并不|不是|并非|而非|难以|无从|无力|未能)"
+)
+_PRE_NEG_LEAD_STRIP_RE = re.compile(
+    r"^(?:因为|由于|鉴于|因此|所以|此外|另外|同时|但是|不过|然而|而且|并且|且|并|而|但|故|这些|那些|这一|这项|这种|这个|该项|该|此|上述|现有|当前|目前|本次|此次|本|其|这|那)+\s*"
+)
+_PREMISE_MULTI_NEUTRAL_RE = re.compile(
+    r"(?:但是|不过|然而|而且|并且|以及|或者|还是|因为|所以|因此|虽然|如果|即使|只能|仅能|"
+    r"不能|无法|不可|没有|并未|尚未|已经|目前|现在|当前|同时|另外|此外|其中|包括|关于|对于|"
+    r"根据|依据|基于|按照|结合|来自|出自|源于|由于|鉴于|分别|两者|两处|两个|两次|同一|该次|"
+    r"上述|现有|本次|此次|指出|提到|认为|表示|以上|以下|左右|大约|超过|多于|少于|足够|非常|"
+    r"仍然|依然|一直|继续|对比|相比|扩大|缩小|变化|增幅|降幅|这些|那些|这一|这项|这种|"
+    r"这个|该项|所有|全部|各组|仅为|只是|进行|通过|直接|严格|范围|限定|可信|作答|验证|"
+    r"判断|要点|结论|摘要|原文|原话|来源|材料|资料|片段|时间轴|绑定|标注|证据|成为|作为|"
+    r"用于|用来|使用|采用|明确|足以|不足以|不构成|不代表|不意味|不存在|不成立|不满足|不符合|"
+    r"难以|无从|无力|未能|确立|建立|推断|证明|论证|说明|消除|限制|有效性|可复现性?|复现性?|"
+    r"样本量?|偏差|水平)"
+)
+_PREMISE_STRUCT_PARTICLES_RE = re.compile(r"[的地得与和及或而]")
+_PREMISE_MODIFIER_SPLIT_RE = re.compile(
+    r"(?:使用|采用|用|以|对|由|因|由于|鉴于|来自|出自|源于|基于|依赖|将|把|使|让|令|"
+    r"排除|消除|确立|建立|推断|证明|论证|说明|代表|不足以|无法|不能|难以|未能|仅|只|均|都|还|也)"
+)
+_ABSTRACT_OUTCOME_HEAD_RE = re.compile(
+    r"^(?:因果效应|因果关系|因果联系|因果结论|相关性|差异|变化规律|归因|影响)"
+)
+_SAFE_REPORTING_MOD_RE = re.compile(
+    r"^(?:测得|记录|记载|观测|采集|获取|所得|报告|给出|展示|显示|说明|表明|指出|"
+    r"上述|本次|此次|当前|目前|现有|这些|那些|两个|两处|两次|单日|上午|午间|中午|"
+    r"未交换传感器|未交换|表面温度?|空气温度|热应激|演示性质|演示)$"
+)
+_SAFE_ENTITY_SUFFIX_RE = re.compile(
+    r"^(?:位置|方位|地点|场所|读数|数据|数值|方法|方式|对比|比较|重复|测量|观测|差异|配对|测点|记录|结果)"
+)
+_CONCRETE_ENTITY_NOUN_PATTERN = (
+    r"传感器|测温仪|探头|仪器|设备|装置|硬件|器件|机器|工具|"
+    r"研究|实验|试验|方案|预算|经费|采购|机构|团队|公司|药物|样品|样本"
+)
+_CONCRETE_ENTITY_PREFIX_RE = re.compile(
+    rf"([\u4e00-\u9fff]{{2,8}}?)({_CONCRETE_ENTITY_NOUN_PATTERN})"
+)
+_CONCRETE_ENTITY_SUFFIX_RE = re.compile(
+    rf"({_CONCRETE_ENTITY_NOUN_PATTERN})(?:已经?|仍|正|刚|被|却|较|很)?([\u4e00-\u9fff]{{2,4}})"
+)
+_EN_UNVERIFIED_MODIFIER_RE = re.compile(
+    r"\b(imported|second[- ]?hand|recently\s+replaced|replaced|uncalibrated|broken|damaged|faulty|defective|malfunctioning|outdated|approved|third[- ]?party|external|expired|unverified)\b"
+    r"|\b(used|foreign|fresh|old|new)\s+(?:sensors?|devices?|thermometers?|instruments?|equipment|probes?|data|readings?)\b",
+    re.IGNORECASE,
+)
+
+
+def _has_ungrounded_negated_premise(
+    clean_clause: str,
+    excerpts: Sequence[str],
+    ev_sentences: Sequence[str],
+) -> bool:
+    """Reject negated claims carrying ungrounded presupposed subjects or state modifiers."""
+    raw_no_refs = _E_REF_TOKEN_RE.sub(
+        " ", _E_REF_BRACKET_GROUP_RE.sub(" ", unicodedata.normalize("NFKC", str(clean_clause or "")))
+    ).strip()
+    probe = _strip_leading_attribution_leadin(raw_no_refs)
+    if not probe:
+        return False
+
+    ev_en_stems = {
+        w[:5]
+        for s in list(excerpts) + list(ev_sentences)
+        for w in re.findall(r"[a-z]{3,}", _normalize_anchor_text(s))
+        if w not in _GENERIC_STOPWORDS_EN
+    }
+    if _has_explicit_negation(probe):
+        for m_en in _EN_UNVERIFIED_MODIFIER_RE.finditer(probe):
+            mod_word = m_en.group(1) or m_en.group(2) or ""
+            stem = re.sub(r"[^a-z]", "", mod_word.lower())[:5]
+            if stem and stem not in ev_en_stems:
+                return True
+
+    if not re.search(r"[\u4e00-\u9fff]", probe):
+        return False
+
+    ev_zh_tokens: set[str] = set()
+    ev_concepts: set[str] = set()
+    for s in list(excerpts) + list(ev_sentences):
+        norm_s = _normalize_anchor_text(s)
+        ev_concepts.update(_extract_concept_tags(s))
+        for dom in _extract_domain_terms(
+            s, include_metric_nouns=True, strip_meta=True, strip_glue=True
+        ):
+            ev_zh_tokens.add(dom)
+        for run in re.findall(r"[\u4e00-\u9fff]{2,}", norm_s):
+            ev_zh_tokens.add(run)
+            for i in range(len(run) - 1):
+                ev_zh_tokens.add(run[i : i + 2])
+            for i in range(len(run) - 2):
+                ev_zh_tokens.add(run[i : i + 3])
+    for concept in ev_concepts:
+        ev_zh_tokens.update(_CONCEPT_COVERAGE_TERMS.get(concept, ()))
+
+    def _measure_premise_coverage(text_slice: str) -> tuple[int, int, int]:
+        norm_slice = _normalize_anchor_text(text_slice)
+        rz = _PREMISE_MULTI_NEUTRAL_RE.sub(" ", norm_slice)
+        rz = _PREMISE_STRUCT_PARTICLES_RE.sub(" ", rz)
+        cov = 0
+        unc = 0
+        max_sp = 0
+        for run in re.findall(r"[\u4e00-\u9fff]{2,}", rz):
+            n = len(run)
+            c_arr = [False] * n
+            for i in range(n):
+                for sp in (2, 3, 4):
+                    if i + sp <= n and run[i : i + sp] in ev_zh_tokens:
+                        for k in range(i, i + sp):
+                            c_arr[k] = True
+            cur = 0
+            for fl in c_arr:
+                if not fl:
+                    unc += 1
+                    cur += 1
+                    if cur > max_sp:
+                        max_sp = cur
+                else:
+                    cov += 1
+                    cur = 0
+        return cov, unc, max_sp
+
+    segs = [
+        _strip_leading_attribution_leadin(s, strip_connector=True)
+        for s in re.split(r"[，,；;。！？!?\n]+", probe)
+    ]
+    segs = [s for s in segs if s]
+    has_any_neg = any(_MAIN_PREDICATE_NEG_RE.search(sg) for sg in segs)
+
+    for seg in segs:
+        neg_matches = list(_MAIN_PREDICATE_NEG_RE.finditer(seg))
+        if neg_matches:
+            last_neg = neg_matches[-1]
+            if last_neg.start() > 0:
+                pre = _PRE_NEG_LEAD_STRIP_RE.sub("", seg[: last_neg.start()].strip()).strip()
+                if pre:
+                    cov, unc, max_sp = _measure_premise_coverage(pre)
+                    ratio = unc / max(1, cov + unc)
+                    if (cov == 0 and unc >= 3) or (unc >= 4 and max_sp >= 4 and ratio >= 0.55):
+                        return True
+        if has_any_neg and "的" in seg:
+            de_parts = seg.split("的")
+            for idx in range(len(de_parts) - 1):
+                mod_raw = de_parts[idx]
+                head_clean = re.sub(
+                    r"^(?:两处|两个|两次|这些|那些|这一|这项|这种|这个|所有|全部|任何|上述)+\s*",
+                    "",
+                    de_parts[idx + 1].strip(),
+                ).strip()
+                if _ABSTRACT_OUTCOME_HEAD_RE.match(head_clean):
+                    continue
+                local_mod = _PREMISE_MODIFIER_SPLIT_RE.split(mod_raw)[-1].strip()
+                local_mod = re.sub(
+                    r"^(?:这一|这项|这种|这个|该项|该|此|本|其|这|那|是|为)+\s*",
+                    "",
+                    local_mod,
+                ).strip()
+                if not local_mod or _SAFE_REPORTING_MOD_RE.fullmatch(local_mod):
+                    continue
+                mc, mu, _ = _measure_premise_coverage(local_mod)
+                if mc == 0 and mu >= 2:
+                    return True
+        if has_any_neg:
+            for m_pref in _CONCRETE_ENTITY_PREFIX_RE.finditer(seg):
+                pref = _PREMISE_MODIFIER_SPLIT_RE.split(m_pref.group(1))[-1].strip()
+                pref = re.sub(
+                    r"^(?:这一|这项|这种|这个|该项|该|此|本|其|这|那|为|以|用|没|未|不|无|从|按|由|仍|却|也|还|只|仅|都|均)+",
+                    "",
+                    pref,
+                ).strip()
+                if not pref or _SAFE_REPORTING_MOD_RE.fullmatch(pref):
+                    continue
+                mc, mu, _ = _measure_premise_coverage(pref)
+                if mc == 0 and mu >= 2:
+                    return True
+            for m_suf in _CONCRETE_ENTITY_SUFFIX_RE.finditer(seg):
+                suf_body = m_suf.group(2).strip()
+                suf = _PREMISE_MODIFIER_SPLIT_RE.split(suf_body)[0].strip()
+                suf = re.sub(r"^(?:和|与|及|或|的|在|上|中|里)+", "", suf).strip()
+                if (
+                    not suf
+                    or _SAFE_REPORTING_MOD_RE.fullmatch(suf)
+                    or _SAFE_ENTITY_SUFFIX_RE.match(suf)
+                ):
+                    continue
+                sc_s, su_s, _ = _measure_premise_coverage(suf)
+                if sc_s == 0 and su_s >= 2 and not _ABSTRACT_OUTCOME_HEAD_RE.match(suf):
+                    return True
+            if not neg_matches:
+                m_origin = re.search(r"(?:来自|出自|源于)\s*([\u4e00-\u9fff]{2,})", seg)
+                if m_origin:
+                    oc, ou, _ = _measure_premise_coverage(m_origin.group(1))
+                    if oc == 0 and ou >= 2:
+                        return True
+                sc, su, ssp = _measure_premise_coverage(seg)
+                if (sc == 0 and su >= 3) or (ssp >= 3 and su / max(1, sc + su) >= 0.45):
+                    return True
+    return False
+
+
 def _is_non_fact_subclause_supported(
     sub_text: str,
     excerpts: Sequence[str],
     ev_sentences: Sequence[str],
 ) -> bool:
-    cleaned = _E_REF_TOKEN_RE.sub(
+    raw_no_refs = _E_REF_TOKEN_RE.sub(
         " ", _E_REF_BRACKET_GROUP_RE.sub(" ", str(sub_text or ""))
     ).strip()
-    cleaned = _LEADING_CONNECTOR_STRIP_RE.sub("", cleaned).strip()
+    cleaned = _strip_leading_attribution_leadin(raw_no_refs, strip_connector=True)
     if not cleaned:
         return True
     if _LEADING_FRAMING_CLAUSE_RE.search(cleaned) or _CITATION_FRAMING_LEADIN_RE.search(cleaned):
@@ -2119,12 +3231,37 @@ def _evaluate_clause_against_cited_evidence(
     Returns ``(ok, error_code, grade)`` where ``grade`` is one of
     ``EXACT_SUPPORTED``, ``HEURISTIC_ONLY``, or ``REJECTED``.
     """
-    excerpts = [str(e or "").strip() for e in cited_excerpts if str(e or "").strip()]
+    excerpts_tuple = tuple(
+        str(e or "").strip() for e in cited_excerpts if str(e or "").strip()
+    )
+    if not excerpts_tuple:
+        return False, "NO_VERIFIED_CITATIONS", "REJECTED"
+    session_tuple = (
+        tuple(str(e or "").strip() for e in session_excerpts if str(e or "").strip())
+        if session_excerpts
+        else ()
+    )
+    return _evaluate_clause_against_cited_evidence_cached(
+        str(clause or ""),
+        excerpts_tuple,
+        bool(check_domain_support),
+        session_tuple,
+    )
+
+
+@lru_cache(maxsize=2048)
+def _evaluate_clause_against_cited_evidence_cached(
+    clause: str,
+    cited_excerpts: tuple[str, ...],
+    check_domain_support: bool,
+    session_excerpts: tuple[str, ...],
+) -> tuple[bool, str | None, str]:
+    excerpts = list(cited_excerpts)
     if not excerpts:
         return False, "NO_VERIFIED_CITATIONS", "REJECTED"
 
     ev_sentences: list[str] = []
-    ev_clause_records: list[tuple[str, str]] = []
+    ev_clause_records: list[tuple[str, str, str]] = []
     for exc in excerpts:
         full_sents = [s.strip() for s in re.split(r"[。！？!?；;\n]+", exc) if s.strip()]
         if not full_sents:
@@ -2133,7 +3270,7 @@ def _evaluate_clause_against_cited_evidence(
             parts = [s.strip() for s in re.split(r"[，,]+", full_sent) if s.strip()]
             for frag in (parts if parts else [full_sent]):
                 ev_sentences.append(frag)
-                ev_clause_records.append((frag, full_sent))
+                ev_clause_records.append((frag, full_sent, exc))
 
     claim_facts = _extract_typed_facts(clause, is_claim=True)
     claim_trend = _extract_trend_direction(clause)
@@ -2183,9 +3320,13 @@ def _evaluate_clause_against_cited_evidence(
             (claim_concepts & _STRICT_SPECIFIC_CONCEPTS) - all_ev_concepts
         ):
             return False, "CITATION_FACT_CONFLICT", "REJECTED"
+        claim_facets = _extract_primary_claim_qualifier_facets(clean_clause_probe)
+        allow_multi_period = not any(
+            f.kind in {"measure", "pct", "cur"} for f in claim_facts
+        )
         matched_atomic_sents = [
-            ev_sent
-            for ev_sent in ev_sentences
+            frag
+            for frag, parent_sent, parent_exc in ev_clause_records
             if _atomic_sentence_supports_claim(
                 claim_facts=claim_facts,
                 claim_trend=claim_trend,
@@ -2194,13 +3335,20 @@ def _evaluate_clause_against_cited_evidence(
                 claim_concepts=claim_concepts,
                 claim_entities=claim_entities,
                 all_ev_anchors=all_ev_anchors,
-                ev_sent=ev_sent,
+                ev_sent=frag,
+            )
+            and not _qualifier_facets_conflict(
+                claim_facets,
+                frag,
+                parent_sent,
+                parent_exc,
+                allow_multi_period_summary=allow_multi_period,
             )
         ]
         if not matched_atomic_sents and len(claim_facts) == 1:
             matched_atomic_sents = [
                 frag
-                for frag, parent_sent in ev_clause_records
+                for frag, parent_sent, parent_exc in ev_clause_records
                 if _atomic_fragment_supports_facts(
                     claim_facts=claim_facts,
                     claim_trend=claim_trend,
@@ -2208,9 +3356,12 @@ def _evaluate_clause_against_cited_evidence(
                     claim_anchors=claim_anchors,
                     claim_concepts=claim_concepts,
                     claim_entities=claim_entities,
+                    claim_facets=claim_facets,
                     all_ev_anchors=all_ev_anchors,
                     frag=frag,
                     parent_sentence=parent_sent,
+                    parent_excerpt=parent_exc,
+                    allow_multi_period_summary=allow_multi_period,
                 )
             ]
         if matched_atomic_sents:
@@ -2227,31 +3378,161 @@ def _evaluate_clause_against_cited_evidence(
             for tail_part in _extract_coordinated_non_fact_tails(clean_clause_probe):
                 if not _is_non_fact_subclause_supported(tail_part, excerpts, ev_sentences):
                     return False, "UNSUPPORTED_CLAIM_UNVERIFIED", "REJECTED"
+            if same_script_excerpts and _has_unsupported_residual_predicate(
+                clean_clause_probe, excerpts, ev_sentences
+            ):
+                return False, "UNSUPPORTED_CLAIM_UNVERIFIED", "REJECTED"
+            if same_script_excerpts and _has_ungrounded_negated_premise(
+                clean_clause_probe, excerpts, ev_sentences
+            ):
+                return False, "UNSUPPORTED_CLAIM_UNVERIFIED", "REJECTED"
             is_exact = same_script_excerpts and any(
                 _exact_sentence_contains_claim(clause, s) for s in matched_atomic_sents
             )
             return True, None, ("EXACT_SUPPORTED" if is_exact else "HEURISTIC_ONLY")
 
         if len(claim_facts) >= 2:
-            sub_parts = [
-                part.strip()
-                for part in re.split(r"[，,；;、\n]+", clean_clause_probe)
-                if part.strip()
-            ]
             sub_fact_groups: list[tuple[str, list[_TypedFact]]] = []
             non_fact_parts: list[str] = []
-            for part in sub_parts:
-                part_facts = _extract_typed_facts(part, is_claim=True)
-                if part_facts:
-                    sub_fact_groups.append((part, part_facts))
+            sub_span_group_ids: list[int] = []
+            next_span_group_id = 1
+            used_unpunctuated_span_split = False
+            used_comparative_transition = False
+            promoted_bare_values: set[str] = set()
+
+            parallel_candidate = clean_clause_probe
+            parallel_extra_clauses: list[str] = []
+            m_par_map = _PARALLEL_MAPPING_RE.search(clean_clause_probe)
+            if m_par_map is not None:
+                m_extra = _STANDALONE_CLAUSE_COMMA_LOOKAHEAD_RE.search(clean_clause_probe)
+                if m_extra is not None and m_extra.start() > m_par_map.end():
+                    parallel_candidate = clean_clause_probe[: m_extra.start()].strip()
+                    parallel_extra_clauses = [
+                        part.strip()
+                        for part in re.split(
+                            r"[，,；;\n]+", clean_clause_probe[m_extra.end() :]
+                        )
+                        if part.strip()
+                    ]
                 else:
-                    non_fact_parts.append(part)
+                    for m_comma in re.finditer(r"[，,]", clean_clause_probe):
+                        if m_comma.start() <= m_par_map.end():
+                            continue
+                        tail_slice = clean_clause_probe[m_comma.end() :].strip()
+                        if len(re.findall(r"[\u4e00-\u9fff]", tail_slice)) < 6:
+                            continue
+                        cand_prefix = clean_clause_probe[: m_comma.start()].strip()
+                        cand_ok, cand_groups, _, _ = _decompose_parallel_respectively_clause(
+                            cand_prefix
+                        )
+                        if cand_ok and cand_groups:
+                            parallel_candidate = cand_prefix
+                            parallel_extra_clauses = [
+                                part.strip()
+                                for part in re.split(r"[，,；;\n]+", tail_slice)
+                                if part.strip()
+                            ]
+                            break
+            is_full_parallel, full_paired, full_trailing, full_promoted = (
+                _decompose_parallel_respectively_clause(parallel_candidate)
+            )
+            if is_full_parallel:
+                if not full_paired:
+                    return False, "CITATION_FACT_CONFLICT", "REJECTED"
+                sub_fact_groups.extend(full_paired)
+                sub_span_group_ids.extend([0] * len(full_paired))
+                non_fact_parts.extend(full_trailing)
+                promoted_bare_values.update(full_promoted)
+                for extra_part in parallel_extra_clauses:
+                    ep_facts = _extract_typed_facts(extra_part, is_claim=True)
+                    if ep_facts:
+                        sub_fact_groups.append((extra_part, ep_facts))
+                        sub_span_group_ids.append(0)
+                    else:
+                        non_fact_parts.append(extra_part)
+            else:
+                comma_parts = [
+                    part.strip()
+                    for part in re.split(r"[，,；;\n]+", clean_clause_probe)
+                    if part.strip()
+                ]
+                for cpart in comma_parts:
+                    is_p, p_groups, p_trail, p_promoted = _decompose_parallel_respectively_clause(
+                        cpart
+                    )
+                    if is_p:
+                        if not p_groups:
+                            return False, "CITATION_FACT_CONFLICT", "REJECTED"
+                        sub_fact_groups.extend(p_groups)
+                        sub_span_group_ids.extend([0] * len(p_groups))
+                        non_fact_parts.extend(p_trail)
+                        promoted_bare_values.update(p_promoted)
+                    else:
+                        for sub_item in re.split(r"、+", cpart):
+                            sub_clean = sub_item.strip()
+                            if not sub_clean:
+                                continue
+                            item_facts = _extract_typed_facts(sub_clean, is_claim=True)
+                            if item_facts:
+                                if len(item_facts) >= 2:
+                                    m_trans = _COMPARATIVE_TRANSITION_RE.search(sub_clean)
+                                    if m_trans is not None:
+                                        base_seg = m_trans.group("base_seg").strip()
+                                        rem_seg = (
+                                            sub_clean[: m_trans.start()]
+                                            + " "
+                                            + sub_clean[m_trans.end() :]
+                                        ).strip()
+                                        base_facts = _extract_typed_facts(
+                                            base_seg, is_claim=True
+                                        )
+                                        rem_facts = _extract_typed_facts(
+                                            rem_seg, is_claim=True
+                                        )
+                                        if base_facts and rem_facts:
+                                            sub_fact_groups.extend(
+                                                [(base_seg, base_facts), (rem_seg, rem_facts)]
+                                            )
+                                            sub_span_group_ids.extend([0, 0])
+                                            used_comparative_transition = True
+                                            continue
+                                    sp_groups, sp_trail = _split_unpunctuated_multi_fact_spans(
+                                        sub_clean
+                                    )
+                                    if len(sp_groups) >= 2:
+                                        sub_fact_groups.extend(sp_groups)
+                                        sub_span_group_ids.extend(
+                                            [next_span_group_id] * len(sp_groups)
+                                        )
+                                        next_span_group_id += 1
+                                        non_fact_parts.extend(sp_trail)
+                                        continue
+                                sub_fact_groups.append((sub_clean, item_facts))
+                                sub_span_group_ids.append(0)
+                            else:
+                                non_fact_parts.append(sub_clean)
+
+            if len(sub_fact_groups) < 2:
+                span_groups, span_trailing = _split_unpunctuated_multi_fact_spans(
+                    clean_clause_probe
+                )
+                if len(span_groups) >= 2:
+                    sub_fact_groups = span_groups
+                    sub_span_group_ids = [next_span_group_id] * len(span_groups)
+                    non_fact_parts = span_trailing
+                    used_unpunctuated_span_split = True
             if len(sub_fact_groups) >= 2:
                 covered_facts: list[_TypedFact] = []
+                span_excs_by_group: dict[int, list[set[str]]] = {}
                 all_sub_supported = True
                 all_sub_exact = True
                 extra_unsupported = False
-                for sub_text, sub_facts in sub_fact_groups:
+                facet_counts: dict[str, int] = {}
+                for fk, _ in claim_facets:
+                    facet_counts[fk] = facet_counts.get(fk, 0) + 1
+                for (sub_text, sub_facts), sp_gid in zip(
+                    sub_fact_groups, sub_span_group_ids, strict=True
+                ):
                     sub_trend = _extract_trend_direction(sub_text)
                     sub_neg = _has_explicit_negation(sub_text)
                     sub_anchors = _extract_subject_metric_anchors(sub_text)
@@ -2259,14 +3540,24 @@ def _evaluate_clause_against_cited_evidence(
                     sub_entities = _extract_named_entities(sub_text)
                     if not sub_entities and len(claim_entities) == 1:
                         sub_entities = claim_entities
+                    sub_facets = _extract_qualifier_facets(sub_text)
+                    existing_sub_kinds = {fk for fk, _ in sub_facets}
+                    if not (used_comparative_transition and "time_of_day" in existing_sub_kinds):
+                        for fk, fv in claim_facets:
+                            if (
+                                fk in {"time_of_day", "clock_time", "group_label", "half_year", "quarter"}
+                                and facet_counts.get(fk, 0) == 1
+                                and fk not in existing_sub_kinds
+                            ):
+                                sub_facets.add((fk, fv))
                     if check_domain_support and (
                         (sub_concepts & _STRICT_SPECIFIC_CONCEPTS) - all_ev_concepts
                     ):
                         all_sub_supported = False
                         break
-                    sub_matches = [
-                        frag
-                        for frag, parent_sent in ev_clause_records
+                    sub_match_pairs = [
+                        (frag, parent_exc)
+                        for frag, parent_sent, parent_exc in ev_clause_records
                         if _atomic_fragment_supports_facts(
                             claim_facts=sub_facts,
                             claim_trend=sub_trend,
@@ -2274,14 +3565,21 @@ def _evaluate_clause_against_cited_evidence(
                             claim_anchors=sub_anchors,
                             claim_concepts=sub_concepts,
                             claim_entities=sub_entities,
+                            claim_facets=sub_facets,
                             all_ev_anchors=all_ev_anchors,
                             frag=frag,
                             parent_sentence=parent_sent,
+                            parent_excerpt=parent_exc,
                         )
                     ]
-                    if not sub_matches:
+                    if not sub_match_pairs:
                         all_sub_supported = False
                         break
+                    if sp_gid > 0:
+                        span_excs_by_group.setdefault(sp_gid, []).append(
+                            {exc for _, exc in sub_match_pairs}
+                        )
+                    sub_matches = [frag for frag, _ in sub_match_pairs]
                     if check_domain_support:
                         for tail_part in _extract_coordinated_non_fact_tails(sub_text):
                             if not _is_non_fact_subclause_supported(
@@ -2292,11 +3590,22 @@ def _evaluate_clause_against_cited_evidence(
                                 break
                         if not all_sub_supported:
                             break
+                        if same_script_excerpts and _has_unsupported_residual_predicate(
+                            sub_text, excerpts, ev_sentences
+                        ):
+                            all_sub_supported = False
+                            extra_unsupported = True
+                            break
                     if not any(
                         _exact_sentence_contains_claim(sub_text, m) for m in sub_matches
                     ):
                         all_sub_exact = False
                     covered_facts.extend(sub_facts)
+                if all_sub_supported and (used_unpunctuated_span_split or span_excs_by_group):
+                    for exc_sets in span_excs_by_group.values():
+                        if exc_sets and not set.intersection(*exc_sets):
+                            all_sub_supported = False
+                            break
                 if all_sub_supported and check_domain_support:
                     for nf_part in non_fact_parts:
                         if not _is_non_fact_subclause_supported(
@@ -2311,11 +3620,24 @@ def _evaluate_clause_against_cited_evidence(
                     all_sub_supported
                     and covered_facts
                     and all(
-                        _fact_matches_in_sentence(cf, covered_facts) for cf in claim_facts
+                        _fact_matches_in_sentence(cf, covered_facts)
+                        or (
+                            cf.kind == "bare"
+                            and cf.value in promoted_bare_values
+                            and any(
+                                ef.value == cf.value and ef.kind != "bare"
+                                for ef in covered_facts
+                            )
+                        )
+                        for cf in claim_facts
                     )
                 ):
                     if not check_domain_support:
                         return True, None, "HEURISTIC_ONLY"
+                    if _has_ungrounded_negated_premise(
+                        clean_clause_probe, excerpts, ev_sentences
+                    ):
+                        return False, "UNSUPPORTED_CLAIM_UNVERIFIED", "REJECTED"
                     return (
                         True,
                         None,
@@ -2338,20 +3660,189 @@ def _evaluate_clause_against_cited_evidence(
             ):
                 return False, "CITATION_FACT_CONFLICT", "REJECTED"
 
-    claim_terms = _polarity_content_terms(clause)
-    if len(claim_terms) >= 2:
-        matched_sents: list[str] = []
+    sub_polarity_parts = [
+        p.strip()
+        for p in re.split(r"[，,；;\n]+", clean_clause_probe)
+        if p.strip()
+    ]
+    polarity_probes = [clean_clause_probe] + (
+        sub_polarity_parts if len(sub_polarity_parts) >= 2 else []
+    )
+    for polarity_probe in polarity_probes:
+        probe_terms = _polarity_content_terms(polarity_probe)
+        if len(probe_terms) < 2:
+            continue
+        probe_trend = _extract_trend_direction(polarity_probe)
+        probe_neg = _has_explicit_negation(polarity_probe)
+        scored_matches: list[tuple[int, str]] = []
         for s in ev_sentences:
-            if len(claim_terms & _polarity_content_terms(s)) >= 2:
-                matched_sents.append(s)
-        if matched_sents:
-            if claim_trend is not None:
+            ov = len(probe_terms & _polarity_content_terms(s))
+            if ov >= 2:
+                scored_matches.append((ov, s))
+        if scored_matches:
+            max_ov = max(ov for ov, _ in scored_matches)
+            matched_sents = (
+                [s for ov, s in scored_matches if ov == max_ov]
+                if max_ov >= 3
+                else [s for _, s in scored_matches]
+            )
+            if probe_trend is not None:
                 ev_trends = [_extract_trend_direction(s) for s in matched_sents]
                 concrete_trends = [t for t in ev_trends if t is not None]
-                if concrete_trends and all(t != claim_trend for t in concrete_trends):
+                if concrete_trends and all(t != probe_trend for t in concrete_trends):
                     return False, "CITATION_FACT_CONFLICT", "REJECTED"
-            if all(_has_explicit_negation(s) != claim_neg for s in matched_sents):
+            if all(_has_explicit_negation(s) != probe_neg for s in matched_sents):
                 return False, "CITATION_FACT_CONFLICT", "REJECTED"
+
+    non_num_facets = _extract_primary_claim_qualifier_facets(clean_clause_probe)
+    non_num_group_facets = {
+        f for f in non_num_facets if f[0] in {"group_label", "exp_role"}
+    }
+    non_num_conflict_facets = {
+        f
+        for f in non_num_facets
+        if f[0] in {"group_label", "exp_role", "clock_time", "time_of_day"}
+    }
+    if non_num_conflict_facets and excerpts:
+        conflict_facet_kinds = {"group_label", "exp_role", "clock_time", "time_of_day"}
+        part_conflict_facets = [
+            {
+                f
+                for f in _extract_primary_claim_qualifier_facets(part)
+                if f[0] in conflict_facet_kinds
+            }
+            for part in sub_polarity_parts
+        ]
+        non_empty_part_facets = [pf for pf in part_conflict_facets if pf]
+
+        # Detect compact ordered parallel ("A 组和 B 组分别在上午十点和中午十二点...")
+        # or conjoined multi-facet clauses ("A 组（上午十点）和 B 组（中午十二点）...")
+        paired_facets: list[set[tuple[str, str]]] = []
+        m_nn_map = re.search(
+            r"(?:分别|依次|各自)\s*(?:在|于|由|向|对|给|以|为|是)?",
+            clean_clause_probe,
+        )
+        if m_nn_map is not None:
+            lhs_raw = _LEADING_FRAMING_CLAUSE_RE.sub(
+                "", _CITATION_FRAMING_LEADIN_RE.sub("", clean_clause_probe[: m_nn_map.start()].strip())
+            ).strip()
+            rhs_raw = clean_clause_probe[m_nn_map.end() :].strip()
+            lhs_exp = _SHARED_GROUP_LIST_FACET_RE.sub(
+                lambda m: "、".join(
+                    f"{ch}组" for ch in re.findall(r"[A-Za-z]", m.group(1))
+                ),
+                lhs_raw,
+            )
+            rhs_exp = _SHARED_GROUP_LIST_FACET_RE.sub(
+                lambda m: "、".join(
+                    f"{ch}组" for ch in re.findall(r"[A-Za-z]", m.group(1))
+                ),
+                rhs_raw,
+            )
+            lhs_parts = [
+                p.strip()
+                for p in _PARALLEL_SUBJECT_SPLIT_RE.split(lhs_exp)
+                if p and p.strip()
+            ]
+            rhs_parts = [
+                p.strip()
+                for p in re.split(
+                    r"[、，,]|\s*(?:和|与|以及|及)\s*", rhs_exp
+                )
+                if p and p.strip()
+            ]
+            if len(lhs_parts) == len(rhs_parts) >= 2:
+                lhs_fsets = [
+                    {
+                        f
+                        for f in _extract_qualifier_facets(lp)
+                        if f[0] in conflict_facet_kinds
+                    }
+                    for lp in lhs_parts
+                ]
+                rhs_fsets = [
+                    {
+                        f
+                        for f in _extract_qualifier_facets(rp)
+                        if f[0] in conflict_facet_kinds
+                    }
+                    for rp in rhs_parts
+                ]
+                cand_pairs = [lf | rf for lf, rf in zip(lhs_fsets, rhs_fsets, strict=True)]
+                if (
+                    all(lhs_fsets)
+                    and all(rhs_fsets)
+                    and all(len(pf) >= 2 for pf in cand_pairs)
+                    and set().union(*cand_pairs) == non_num_conflict_facets
+                ):
+                    paired_facets = cand_pairs
+        elif _PARALLEL_MAPPING_RE.search(clean_clause_probe) is None:
+            conj_parts = [
+                p.strip()
+                for p in re.split(r"\s*(?:和|与|以及|及)\s*", clean_clause_probe)
+                if p and p.strip()
+            ]
+            if len(conj_parts) >= 2:
+                conj_fsets = [
+                    {
+                        f
+                        for f in _extract_primary_claim_qualifier_facets(cp)
+                        if f[0] in conflict_facet_kinds
+                    }
+                    for cp in conj_parts
+                ]
+                if (
+                    all(len(cf) >= 2 for cf in conj_fsets)
+                    and set().union(*conj_fsets) == non_num_conflict_facets
+                ):
+                    paired_facets = conj_fsets
+
+        if len(non_empty_part_facets) >= 2 and all(
+            len(pf) >= 2 for pf in non_empty_part_facets
+        ):
+            if any(
+                all(
+                    _qualifier_facets_conflict(
+                        pf, exc, allow_multi_period_summary=True
+                    )
+                    for exc in excerpts
+                )
+                for pf in non_empty_part_facets
+            ):
+                return False, "CITATION_FACT_CONFLICT", "REJECTED"
+        elif paired_facets:
+            if any(
+                all(
+                    _qualifier_facets_conflict(
+                        pf, exc, allow_multi_period_summary=True
+                    )
+                    for exc in excerpts
+                )
+                for pf in paired_facets
+            ):
+                return False, "CITATION_FACT_CONFLICT", "REJECTED"
+        elif (
+            {k for k, _ in non_num_conflict_facets} == {"time_of_day"}
+            and len(non_num_conflict_facets) >= 2
+            and len(excerpts) >= 2
+        ):
+            if any(
+                all(
+                    _qualifier_facets_conflict(
+                        {single_facet}, exc, allow_multi_period_summary=True
+                    )
+                    for exc in excerpts
+                )
+                for single_facet in non_num_conflict_facets
+            ):
+                return False, "CITATION_FACT_CONFLICT", "REJECTED"
+        elif all(
+            _qualifier_facets_conflict(
+                non_num_conflict_facets, exc, allow_multi_period_summary=True
+            )
+            for exc in excerpts
+        ):
+            return False, "CITATION_FACT_CONFLICT", "REJECTED"
 
     if not check_domain_support:
         return True, None, "HEURISTIC_ONLY"
@@ -2381,8 +3872,13 @@ def _evaluate_clause_against_cited_evidence(
     claim_domain = _extract_domain_terms(
         clause, include_metric_nouns=True, strip_meta=True, strip_glue=True
     )
-    claim_support = claim_domain | claim_concepts
-    has_substantive_claim = bool(claim_concepts) or len(claim_domain) >= 2
+    claim_facet_tags = {
+        f"f:{fk}:{fv}" for fk, fv in non_num_group_facets
+    }
+    claim_support = claim_domain | claim_concepts | claim_facet_tags
+    has_substantive_claim = (
+        bool(claim_concepts) or bool(claim_facet_tags) or len(claim_domain) >= 2
+    )
     if same_script:
         pool_concepts: set[str] = set()
         for s in pool_sentences:
@@ -2399,11 +3895,31 @@ def _evaluate_clause_against_cited_evidence(
             ev_dom = _extract_domain_terms(
                 s, include_metric_nouns=True, strip_meta=True, strip_glue=True
             )
-            ev_support = ev_dom | _extract_concept_tags(s)
+            ev_facet_tags = {
+                f"f:{fk}:{fv}"
+                for fk, fv in _extract_qualifier_facets(s)
+                if fk in {"group_label", "exp_role"}
+            }
+            ev_support = ev_dom | _extract_concept_tags(s) | ev_facet_tags
             if claim_support & ev_support:
                 supported = True
                 break
         if not supported:
+            return False, "UNSUPPORTED_CLAIM_UNVERIFIED", "REJECTED"
+        for tail_part in _extract_coordinated_non_fact_tails(clean_clause_probe):
+            if not _is_non_fact_subclause_supported(
+                tail_part, pool_excerpts, pool_sentences
+            ):
+                return False, "UNSUPPORTED_CLAIM_UNVERIFIED", "REJECTED"
+        if _CAUSAL_EXTRAPOLATION_CLAIM_RE.search(
+            clean_clause_probe
+        ) and _has_unsupported_residual_predicate(
+            clean_clause_probe, pool_excerpts, pool_sentences
+        ):
+            return False, "UNSUPPORTED_CLAIM_UNVERIFIED", "REJECTED"
+        if _has_ungrounded_negated_premise(
+            clean_clause_probe, pool_excerpts, pool_sentences
+        ):
             return False, "UNSUPPORTED_CLAIM_UNVERIFIED", "REJECTED"
         is_exact = any(_exact_sentence_contains_claim(clause, s) for s in ev_sentences)
         return True, None, ("EXACT_SUPPORTED" if is_exact else "HEURISTIC_ONLY")
@@ -2421,6 +3937,10 @@ def _evaluate_clause_against_cited_evidence(
         if w not in _GENERIC_STOPWORDS_EN
     }
     if ev_concepts and ((claim_concepts & _STRICT_SPECIFIC_CONCEPTS) - ev_concepts):
+        return False, "UNSUPPORTED_CLAIM_UNVERIFIED", "REJECTED"
+    if _has_ungrounded_negated_premise(
+        clean_clause_probe, pool_excerpts, pool_sentences
+    ):
         return False, "UNSUPPORTED_CLAIM_UNVERIFIED", "REJECTED"
     overlap = (claim_concepts | claim_en) & (ev_concepts | ev_en)
     family_related = any(
@@ -2474,6 +3994,7 @@ def _is_substantive_note_claim(text: str) -> bool:
     return bool(en_words)
 
 
+@lru_cache(maxsize=4096)
 def _sanitize_citation_note_with_grade(note_zh: str, excerpt: str) -> tuple[str, bool, str]:
     """Verify citation note_zh and return ``(safe_note, was_pruned, grade)``."""
     clean_note = str(note_zh or "").strip()
@@ -2498,6 +4019,84 @@ def _sanitize_citation_note(note_zh: str, excerpt: str) -> tuple[str, bool]:
     """Verify citation note_zh against its bound evidence excerpt across all exits."""
     safe_note, was_pruned, _ = _sanitize_citation_note_with_grade(note_zh, excerpt)
     return safe_note, was_pruned
+
+
+def _parallel_inline_refs_consistent(
+    clause: str,
+    cited_excerpts: Mapping[str, str],
+    *,
+    check_domain_support: bool = True,
+    session_excerpts: Sequence[str] | None = None,
+) -> bool:
+    """Verify distributed per-value `[E#]` citations in parallel enumerations match paired claims."""
+    m_map = _PARALLEL_MAPPING_RE.search(clause)
+    if m_map is None:
+        return True
+    clean_clause = _E_REF_TOKEN_RE.sub(
+        " ", _E_REF_BRACKET_GROUP_RE.sub(" ", str(clause or ""))
+    ).strip()
+    is_p, paired_groups, _, _ = _decompose_parallel_respectively_clause(clean_clause)
+    if not is_p or not paired_groups:
+        return True
+
+    is_english_respectively = m_map.group(0).strip().lower() == "respectively"
+    if is_english_respectively:
+        verb_match = re.search(
+            r"\b(?:were|are|was|is|measured|recorded|reached)\b",
+            clause[: m_map.start()],
+            re.IGNORECASE,
+        )
+        if verb_match is None:
+            return True
+        rhs_raw = clause[verb_match.end() : m_map.start()].strip()
+    else:
+        rhs_raw = clause[m_map.end() :].lstrip(" ：:").strip()
+
+    # Protect commas inside `[E1, E2]` groups before splitting RHS chunks.
+    protected_rhs = re.sub(
+        r"\[[^\[\]]+\]",
+        lambda m: m.group(0).replace(",", "\x00").replace("，", "\x00"),
+        rhs_raw,
+    )
+    raw_chunks = [
+        p.replace("\x00", ",").strip()
+        for p in _PARALLEL_RHS_SPLIT_RE.split(protected_rhs)
+        if p and p.strip()
+    ]
+    raw_fact_chunks: list[str] = []
+    for chunk in raw_chunks:
+        chunk_no_refs = _E_REF_TOKEN_RE.sub(
+            " ", _E_REF_BRACKET_GROUP_RE.sub(" ", chunk)
+        ).strip()
+        if _extract_typed_facts(chunk_no_refs, is_claim=True):
+            raw_fact_chunks.append(chunk)
+        else:
+            break
+
+    if (
+        len(raw_fact_chunks) != len(paired_groups)
+        or sum(1 for ch in raw_fact_chunks if _extract_e_ref_nums(ch)) < 2
+    ):
+        return True
+
+    for (synth_text, _), raw_chunk in zip(paired_groups, raw_fact_chunks, strict=True):
+        c_nums = _extract_e_ref_nums(raw_chunk)
+        if not c_nums:
+            continue
+        c_excs = [
+            cited_excerpts[f"E{num}"]
+            for num in c_nums
+            if f"E{num}" in cited_excerpts
+        ]
+        ok_item, _, _ = _evaluate_clause_against_cited_evidence(
+            synth_text,
+            c_excs,
+            check_domain_support=check_domain_support,
+            session_excerpts=session_excerpts,
+        )
+        if not ok_item:
+            return False
+    return True
 
 
 def _prune_ungrounded_ref_clauses(
@@ -2542,30 +4141,272 @@ def _prune_ungrounded_ref_clauses(
         else:
             expanded_clauses.append((clause, delim))
 
+    # Re-merge semicolon-separated parallel RHS items (e.g. "上午、午间的温差分别为 8°C；9°C [E1][E6]")
+    merged_clauses: list[tuple[str, str]] = []
+    for cl_txt, cl_delim in expanded_clauses:
+        if merged_clauses:
+            prev_txt, prev_delim = merged_clauses[-1]
+            if (
+                prev_delim.strip() in {"；", ";"}
+                and _PARALLEL_MAPPING_RE.search(prev_txt) is not None
+                and (not _extract_e_ref_nums(prev_txt) or _is_orphan_bare_value_fragment(cl_txt))
+            ):
+                merged_clauses[-1] = (f"{prev_txt}{prev_delim}{cl_txt}", cl_delim)
+                continue
+        merged_clauses.append((cl_txt, cl_delim))
+    expanded_clauses = merged_clauses
+
     kept_clauses: list[tuple[str, str]] = []
+    dropped_prior_clause = False
     for clause, delim in expanded_clauses:
         nfkc_clause = unicodedata.normalize("NFKC", clause).strip()
         if "|" in nfkc_clause and re.fullmatch(r"[\s|:-]+", nfkc_clause):
+            dropped_prior_clause = True
             continue
         clause_nums = _extract_e_ref_nums(clause)
         has_invalid = any(f"E{num}" not in valid_labels for num in clause_nums)
         has_valid_ref = any(f"E{num}" in valid_labels for num in clause_nums)
         if not has_valid_ref:
+            dropped_prior_clause = True
             continue
         if "|" in nfkc_clause:
             if has_invalid or not _is_substantive_cited_subclause(clause):
+                dropped_prior_clause = True
                 continue
             kept_clauses.append((clause, delim))
+            dropped_prior_clause = False
             continue
 
         top_subs = _split_top_level_comma_clauses(clause)
         if len(top_subs) <= 1:
+            if dropped_prior_clause and _is_orphan_bare_value_fragment(clause):
+                if conflict_tracker is not None and cited_excerpts is not None:
+                    conflict_tracker.append("CITATION_FACT_CONFLICT")
+                dropped_prior_clause = True
+                continue
             if has_invalid or (
                 require_valid_ref_per_sentence and not _is_substantive_cited_subclause(clause)
             ):
+                dropped_prior_clause = True
                 continue
             kept_clauses.append((clause, delim))
+            dropped_prior_clause = False
             continue
+
+        if cited_excerpts is not None:
+            cited_sub_indices = [
+                i for i, (s_txt, _) in enumerate(top_subs) if _extract_e_ref_nums(s_txt)
+            ]
+            clean_whole_clause = _E_REF_TOKEN_RE.sub(
+                " ", _E_REF_BRACKET_GROUP_RE.sub(" ", clause)
+            ).strip()
+            m_par_whole = _PARALLEL_MAPPING_RE.search(clean_whole_clause)
+            is_parallel_clause = False
+            if m_par_whole is not None:
+                is_p_whole, _, _, _ = _decompose_parallel_respectively_clause(clean_whole_clause)
+                lhs_cand = re.sub(
+                    r"^(?:在|于|对于|关于|其中)\s*",
+                    "",
+                    _CITATION_FRAMING_LEADIN_RE.sub(
+                        "", _LEADING_FRAMING_CLAUSE_RE.sub("", clean_whole_clause[: m_par_whole.start()].strip())
+                    ).strip(),
+                ).strip()
+                is_parallel_clause = is_p_whole or (
+                    len([p for p in _PARALLEL_SUBJECT_SPLIT_RE.split(lhs_cand) if p and p.strip()]) >= 2
+                )
+            terminal_sub = top_subs[-1][0]
+            is_terminal_attribution_tag = bool(
+                len(top_subs) >= 2 and _CITATION_FRAMING_LEADIN_RE.search(terminal_sub)
+            )
+            is_single_terminal_ref = (
+                cited_sub_indices == [len(top_subs) - 1]
+                and not has_invalid
+                and (
+                    (
+                        _is_substantive_cited_subclause(terminal_sub)
+                        and not _CITATION_FRAMING_LEADIN_RE.search(terminal_sub)
+                    )
+                    or is_terminal_attribution_tag
+                )
+            )
+            is_single_leading_ref = False
+            lead_idx = -1
+            if len(top_subs) >= 2 and not has_invalid and len(cited_sub_indices) == 1:
+                cand_lead_idx = cited_sub_indices[0]
+                if cand_lead_idx < len(top_subs) - 1 and all(
+                    bool(
+                        _LEADING_FRAMING_CLAUSE_RE.search(p_txt.strip())
+                        or not _LEADING_CONNECTOR_STRIP_RE.sub("", p_txt.strip()).strip()
+                    )
+                    for p_txt, _ in top_subs[:cand_lead_idx]
+                ):
+                    cand_lead_sub = top_subs[cand_lead_idx][0]
+                    if _is_leading_citation_leadin_subclause(
+                        cand_lead_sub, next_has_ref=False
+                    ):
+                        is_single_leading_ref = True
+                        lead_idx = cand_lead_idx
+            is_distributed_parallel = (
+                is_parallel_clause
+                and len(cited_sub_indices) >= 2
+                and any(_is_orphan_bare_value_fragment(top_subs[i][0]) for i in cited_sub_indices[1:])
+            )
+            if is_distributed_parallel and has_invalid:
+                dropped_prior_clause = True
+                continue
+            if (
+                is_single_terminal_ref
+                or is_single_leading_ref
+                or (is_distributed_parallel and not has_invalid)
+            ):
+                whole_ref_texts = [
+                    cited_excerpts[f"E{num}"]
+                    for num in clause_nums
+                    if f"E{num}" in cited_excerpts
+                ]
+                ok_whole, conflict_whole, grade_whole = _evaluate_clause_against_cited_evidence(
+                    clause,
+                    whole_ref_texts,
+                    check_domain_support=check_domain_support,
+                    session_excerpts=session_excerpts,
+                )
+                if ok_whole and is_parallel_clause and len(cited_sub_indices) >= 2:
+                    if not _parallel_inline_refs_consistent(
+                        clause,
+                        cited_excerpts,
+                        check_domain_support=check_domain_support,
+                        session_excerpts=session_excerpts,
+                    ):
+                        ok_whole = False
+                        conflict_whole = "CITATION_FACT_CONFLICT"
+                if ok_whole:
+                    whole_ev_sents: list[str] = []
+                    for exc in whole_ref_texts:
+                        parts = [
+                            s.strip()
+                            for s in re.split(r"[。！？!?；;，,\n]+", exc)
+                            if s.strip()
+                        ]
+                        whole_ev_sents.extend(parts if parts else [exc])
+                    all_prefixes_ok = True
+                    if is_single_terminal_ref:
+                        for sub, _ in top_subs[:-1]:
+                            if _extract_e_ref_nums(sub) or _extract_typed_facts(sub, is_claim=True):
+                                continue
+                            sub_chars = len(re.findall(r"[\u4e00-\u9fffA-Za-z]", sub))
+                            sub_facets = _extract_primary_claim_qualifier_facets(sub)
+                            is_framing_or_scope = bool(
+                                _LEADING_FRAMING_CLAUSE_RE.search(sub.strip())
+                                or _ATTRIBUTION_VERB_RE.search(sub)
+                                or sub_facets
+                            )
+                            if is_parallel_clause:
+                                if sub_chars >= 4 and not is_framing_or_scope:
+                                    if not _is_non_fact_subclause_supported(
+                                        sub, whole_ref_texts, whole_ev_sents
+                                    ):
+                                        all_prefixes_ok = False
+                                        break
+                                elif (
+                                    sub_facets
+                                    and whole_ref_texts
+                                    and all(
+                                        _qualifier_facets_conflict(sub_facets, exc)
+                                        for exc in whole_ref_texts
+                                    )
+                                ):
+                                    all_prefixes_ok = False
+                                    break
+                            elif is_framing_or_scope:
+                                if sub_chars >= 4 and not (
+                                    _LEADING_FRAMING_CLAUSE_RE.search(sub.strip())
+                                    or _ATTRIBUTION_VERB_RE.search(sub)
+                                ):
+                                    if not _is_non_fact_subclause_supported(
+                                        sub, whole_ref_texts, whole_ev_sents
+                                    ):
+                                        all_prefixes_ok = False
+                                        break
+                                if (
+                                    sub_facets
+                                    and whole_ref_texts
+                                    and all(
+                                        _qualifier_facets_conflict(sub_facets, exc)
+                                        for exc in whole_ref_texts
+                                    )
+                                ):
+                                    all_prefixes_ok = False
+                                    break
+                            elif sub_chars >= 4:
+                                if not _is_non_fact_subclause_supported(
+                                    sub, whole_ref_texts, whole_ev_sents
+                                ):
+                                    all_prefixes_ok = False
+                                    break
+                            else:
+                                all_prefixes_ok = False
+                                break
+                    elif is_single_leading_ref:
+                        for sub, _ in top_subs[lead_idx + 1 :]:
+                            if _extract_e_ref_nums(sub) or _extract_typed_facts(sub, is_claim=True):
+                                continue
+                            sub_chars = len(re.findall(r"[\u4e00-\u9fffA-Za-z]", sub))
+                            sub_facets = _extract_primary_claim_qualifier_facets(sub)
+                            if (
+                                sub_facets
+                                and whole_ref_texts
+                                and all(
+                                    _qualifier_facets_conflict(sub_facets, exc)
+                                    for exc in whole_ref_texts
+                                )
+                            ):
+                                all_prefixes_ok = False
+                                break
+                            if sub_chars >= 4 and not (
+                                _LEADING_FRAMING_CLAUSE_RE.search(sub.strip())
+                                or _CITATION_FRAMING_LEADIN_RE.search(sub)
+                            ):
+                                if not _is_non_fact_subclause_supported(
+                                    sub, whole_ref_texts, whole_ev_sents
+                                ):
+                                    all_prefixes_ok = False
+                                    break
+                        if not all_prefixes_ok:
+                            if conflict_tracker is not None:
+                                conflict_tracker.append("UNSUPPORTED_CLAIM_UNVERIFIED")
+                            dropped_prior_clause = True
+                            continue
+                    if all_prefixes_ok:
+                        if grade_tracker is not None:
+                            grade_tracker.append(grade_whole)
+                        kept_clauses.append((clause, delim))
+                        dropped_prior_clause = False
+                        continue
+                else:
+                    if (
+                        is_parallel_clause
+                        or is_terminal_attribution_tag
+                        or is_single_leading_ref
+                    ):
+                        if conflict_tracker is not None and conflict_whole:
+                            conflict_tracker.append(conflict_whole)
+                        dropped_prior_clause = True
+                        continue
+                    lead_sub = top_subs[0][0]
+                    lead_facets = _extract_qualifier_facets(lead_sub)
+                    if (
+                        lead_facets
+                        and not _extract_typed_facts(lead_sub, is_claim=True)
+                        and whole_ref_texts
+                        and all(
+                            _qualifier_facets_conflict(lead_facets, exc)
+                            for exc in whole_ref_texts
+                        )
+                    ):
+                        if conflict_tracker is not None and conflict_whole:
+                            conflict_tracker.append(conflict_whole)
+                        dropped_prior_clause = True
+                        continue
 
         # Multi-subclause sentence: prune every comma sub-clause lacking valid citation
         # (including valid+uncited mixes as well as valid+invalid mixes).
@@ -2580,16 +4421,41 @@ def _prune_ungrounded_ref_clauses(
                 attach_next_as_leadin_claim = False
                 continue
             if attach_next_as_leadin_claim and not sub_has_valid:
-                attach_next_as_leadin_claim = False
+                attach_next_as_leadin_claim = bool(
+                    sub_i < len(top_subs) - 1
+                    and not _extract_typed_facts(sub, is_claim=True)
+                    and _extract_qualifier_facets(sub)
+                )
                 if _is_substantive_cited_subclause(sub):
                     kept_subs.append((sub, sub_sep))
                     seen_substantive_cited = True
                 continue
             attach_next_as_leadin_claim = False
             if sub_has_valid:
-                if _CITATION_FRAMING_LEADIN_RE.search(sub) and not seen_substantive_cited:
+                can_lead_here = bool(
+                    sub_i == 0
+                    or seen_substantive_cited
+                    or all(
+                        _LEADING_FRAMING_CLAUSE_RE.search(p_txt.strip())
+                        or not _LEADING_CONNECTOR_STRIP_RE.sub(
+                            "", p_txt.strip()
+                        ).strip()
+                        for p_txt, _ in top_subs[:sub_i]
+                    )
+                )
+                is_leading_attr_sub = bool(
+                    can_lead_here
+                    and sub_i < len(top_subs) - 1
+                    and _is_leading_citation_leadin_subclause(
+                        sub,
+                        next_has_ref=bool(_extract_e_ref_nums(top_subs[sub_i + 1][0])),
+                    )
+                )
+                if is_leading_attr_sub:
                     kept_subs.append((sub, sub_sep))
                     attach_next_as_leadin_claim = True
+                    continue
+                if _CITATION_FRAMING_LEADIN_RE.search(sub):
                     continue
                 if not _is_substantive_cited_subclause(sub):
                     continue
@@ -2650,18 +4516,73 @@ def _prune_ungrounded_ref_clauses(
 
         has_any_valid_in_kept = any(
             any(f"E{num}" in valid_labels for num in _extract_e_ref_nums(s_txt))
-            and _is_substantive_cited_subclause(s_txt)
+            and (
+                _is_substantive_cited_subclause(s_txt)
+                or (
+                    _is_leading_citation_leadin_subclause(s_txt, next_has_ref=False)
+                    and len(kept_subs) >= 2
+                    and any(
+                        _is_substantive_cited_subclause(other_txt)
+                        for other_txt, _ in kept_subs
+                    )
+                )
+            )
             for s_txt, _ in kept_subs
         )
         if not kept_subs or not has_any_valid_in_kept:
+            dropped_prior_clause = True
             continue
+        conflict_added_for_clause = False
         if cited_excerpts is not None:
             # Verify each substantive cited sub-clause independently so a valid fact survives
             # while an adjacent contradicting/unverified sub-clause (G11) is cleanly isolated.
             checked_subs: list[tuple[str, str]] = []
             pending_prefix: list[tuple[str, str]] = []
-            for s_txt, s_sep in kept_subs:
+
+            def _flush_pending_prefix() -> None:
+                nonlocal conflict_added_for_clause
+                if not pending_prefix:
+                    return
+                pending_probe = "".join(
+                    p_txt + (p_sep or "，") for p_txt, p_sep in pending_prefix
+                ).strip()
+                pending_refs = _extract_e_ref_nums(pending_probe)
+                if any(f"E{num}" in valid_labels for num in pending_refs):
+                    pending_ref_texts = [
+                        cited_excerpts[f"E{num}"]
+                        for num in pending_refs
+                        if f"E{num}" in cited_excerpts
+                    ]
+                    ok_pend, conflict_pend, grade_pend = _evaluate_clause_against_cited_evidence(
+                        pending_probe,
+                        pending_ref_texts,
+                        check_domain_support=check_domain_support,
+                        session_excerpts=session_excerpts,
+                    )
+                    if ok_pend:
+                        if grade_tracker is not None:
+                            grade_tracker.append(grade_pend)
+                        checked_subs.extend(pending_prefix)
+                    elif conflict_tracker is not None and conflict_pend:
+                        conflict_tracker.append(conflict_pend)
+                        conflict_added_for_clause = True
+                pending_prefix.clear()
+
+            for k_i, (s_txt, s_sep) in enumerate(kept_subs):
                 s_refs = _extract_e_ref_nums(s_txt)
+                s_is_leading_attr = bool(
+                    any(f"E{num}" in valid_labels for num in s_refs)
+                    and k_i + 1 < len(kept_subs)
+                    and _is_leading_citation_leadin_subclause(
+                        s_txt,
+                        next_has_ref=bool(_extract_e_ref_nums(kept_subs[k_i + 1][0])),
+                    )
+                )
+                if s_is_leading_attr:
+                    if any(_extract_e_ref_nums(p_txt) for p_txt, _ in pending_prefix):
+                        _flush_pending_prefix()
+                    pending_prefix.append((s_txt, s_sep))
+                    continue
                 s_has_substantive_ref = (
                     any(f"E{num}" in valid_labels for num in s_refs)
                     and _is_substantive_cited_subclause(s_txt)
@@ -2670,6 +4591,12 @@ def _prune_ungrounded_ref_clauses(
                 if not s_has_substantive_ref:
                     pending_prefix.append((s_txt, s_sep))
                     continue
+                if pending_prefix and any(_extract_e_ref_nums(p_txt) for p_txt, _ in pending_prefix):
+                    if any(
+                        not _extract_e_ref_nums(p_txt) and _is_substantive_cited_subclause(p_txt)
+                        for p_txt, _ in pending_prefix
+                    ):
+                        _flush_pending_prefix()
                 prefix_str = "".join(
                     p_txt + (p_sep or "，") for p_txt, p_sep in pending_prefix
                 )
@@ -2693,32 +4620,95 @@ def _prune_ungrounded_ref_clauses(
                 else:
                     if conflict_tracker is not None and conflict_sub:
                         conflict_tracker.append(conflict_sub)
-                pending_prefix = []
-            if pending_prefix:
-                pending_probe = "".join(
-                    p_txt + (p_sep or "，") for p_txt, p_sep in pending_prefix
-                ).strip()
-                pending_refs = _extract_e_ref_nums(pending_probe)
-                if any(f"E{num}" in valid_labels for num in pending_refs):
-                    pending_ref_texts = [
-                        cited_excerpts[f"E{num}"]
-                        for num in pending_refs
-                        if f"E{num}" in cited_excerpts
-                    ]
-                    ok_pend, conflict_pend, grade_pend = _evaluate_clause_against_cited_evidence(
-                        pending_probe,
-                        pending_ref_texts,
-                        check_domain_support=check_domain_support,
-                        session_excerpts=session_excerpts,
+                        conflict_added_for_clause = True
+                    s_txt_clean = _E_REF_TOKEN_RE.sub(
+                        " ", _E_REF_BRACKET_GROUP_RE.sub(" ", str(s_txt or ""))
+                    ).strip()
+                    s_txt_non_period_facets = {
+                        fk
+                        for fk, _ in _extract_qualifier_facets(s_txt_clean)
+                        if fk != "time_of_day"
+                    }
+                    is_relative_delta_tail = bool(
+                        re.match(
+                            r"^(?:且|并|而|但)?\s*(?:较|比|相比|相较|高于|低于|多于|少于|高出|低出|扩大了?|增|减)",
+                            s_txt_clean,
+                        )
+                        and not s_txt_non_period_facets
                     )
-                    if ok_pend:
-                        if grade_tracker is not None:
-                            grade_tracker.append(grade_pend)
-                        checked_subs.extend(pending_prefix)
-                    elif conflict_tracker is not None and conflict_pend:
-                        conflict_tracker.append(conflict_pend)
+                    if (
+                        pending_prefix
+                        and is_relative_delta_tail
+                        and _PARALLEL_MAPPING_RE.search(sub_probe) is None
+                    ):
+                        clean_prefix = prefix_str.rstrip("，,;；、 ").strip()
+                        if (
+                            clean_prefix
+                            and not _is_orphan_bare_value_fragment(clean_prefix)
+                            and any(
+                                f.kind in {"measure", "pct", "cur"}
+                                for f in _extract_typed_facts(
+                                    clean_prefix, is_claim=True
+                                )
+                            )
+                        ):
+                            pref_ref_nums = [
+                                num
+                                for num in s_refs
+                                if f"E{num}" in cited_excerpts
+                                and _evaluate_clause_against_cited_evidence(
+                                    clean_prefix,
+                                    [cited_excerpts[f"E{num}"]],
+                                    check_domain_support=check_domain_support,
+                                    session_excerpts=session_excerpts,
+                                )[0]
+                            ]
+                            if not pref_ref_nums and len(s_refs) >= 2:
+                                ok_multi, _, _ = _evaluate_clause_against_cited_evidence(
+                                    clean_prefix,
+                                    clause_ref_texts,
+                                    check_domain_support=check_domain_support,
+                                    session_excerpts=session_excerpts,
+                                )
+                                if ok_multi:
+                                    pref_ref_nums = [
+                                        num for num in s_refs if f"E{num}" in cited_excerpts
+                                    ]
+                            if pref_ref_nums:
+                                ok_pref, _, grade_pref = _evaluate_clause_against_cited_evidence(
+                                    clean_prefix,
+                                    [cited_excerpts[f"E{n}"] for n in pref_ref_nums],
+                                    check_domain_support=check_domain_support,
+                                    session_excerpts=session_excerpts,
+                                )
+                                if ok_pref:
+                                    if grade_tracker is not None:
+                                        grade_tracker.append(grade_pref)
+                                    ref_suffix = "".join(f"[E{n}]" for n in pref_ref_nums)
+                                    checked_subs.append((f"{clean_prefix} {ref_suffix}", ""))
+                pending_prefix.clear()
+            if pending_prefix:
+                _flush_pending_prefix()
+            if len(checked_subs) < len(top_subs):
+                checked_subs = [
+                    (s_txt, s_sep)
+                    for s_txt, s_sep in checked_subs
+                    if not _is_orphan_bare_value_fragment(s_txt)
+                ]
             kept_subs = checked_subs
             if not kept_subs:
+                if conflict_tracker is not None and not conflict_added_for_clause:
+                    conflict_tracker.append("CITATION_FACT_CONFLICT")
+                dropped_prior_clause = True
+                continue
+        elif len(kept_subs) < len(top_subs):
+            kept_subs = [
+                (s_txt, s_sep)
+                for s_txt, s_sep in kept_subs
+                if not _is_orphan_bare_value_fragment(s_txt)
+            ]
+            if not kept_subs:
+                dropped_prior_clause = True
                 continue
         rejoined = ""
         for k_i, (s_txt, s_sep) in enumerate(kept_subs):
@@ -2726,6 +4716,7 @@ def _prune_ungrounded_ref_clauses(
             if k_i < len(kept_subs) - 1:
                 rejoined += s_sep or "，"
         kept_clauses.append((rejoined, delim))
+        dropped_prior_clause = False
 
     # Also enforce consistency for single-subclause sentences and table rows before joining
     if cited_excerpts is not None:
@@ -2748,6 +4739,19 @@ def _prune_ungrounded_ref_clauses(
             if not ok_consistent:
                 if conflict_tracker is not None and conflict_code:
                     conflict_tracker.append(conflict_code)
+                continue
+            if (
+                _PARALLEL_MAPPING_RE.search(c_txt) is not None
+                and len(_extract_e_ref_nums(c_txt)) >= 2
+                and not _parallel_inline_refs_consistent(
+                    c_txt,
+                    cited_excerpts,
+                    check_domain_support=check_domain_support,
+                    session_excerpts=session_excerpts,
+                )
+            ):
+                if conflict_tracker is not None:
+                    conflict_tracker.append("CITATION_FACT_CONFLICT")
                 continue
             if grade_tracker is not None:
                 grade_tracker.append(grade_consistent)
@@ -3418,6 +5422,98 @@ def _is_mlx_whisper_runtime_installed() -> bool:
     return importlib.util.find_spec("mlx_whisper") is not None
 
 
+_NPY_DESCR_RE = re.compile(r"^[<>|=]?([biufcmMSUV])([1-9][0-9]*)$")
+_SAFETENSORS_DTYPE_BYTES: dict[str, int] = {
+    "BOOL": 1,
+    "U8": 1,
+    "I8": 1,
+    "F8_E5M2": 1,
+    "F8_E4M3": 1,
+    "I16": 2,
+    "U16": 2,
+    "F16": 2,
+    "BF16": 2,
+    "I32": 4,
+    "U32": 4,
+    "F32": 4,
+    "I64": 8,
+    "U64": 8,
+    "F64": 8,
+}
+
+
+def _validate_npy_stream(member: Any, declared_size: int) -> tuple[bool, int]:
+    """Validate NPY v1/v2/v3 header syntax, dtype/shape bounds, and exact payload length."""
+    try:
+        prefix = member.read(8)
+        if not isinstance(prefix, (bytes, bytearray)) or len(prefix) != 8:
+            return False, 0
+        if prefix[:6] != b"\x93NUMPY":
+            return False, 0
+        major, minor = prefix[6], prefix[7]
+        if (major, minor) == (1, 0):
+            len_raw = member.read(2)
+            if len(len_raw) != 2:
+                return False, 0
+            hlen = struct.unpack("<H", len_raw)[0]
+            prefix_len = 10
+            hdr_encoding = "latin1"
+        elif (major, minor) in {(2, 0), (3, 0)}:
+            len_raw = member.read(4)
+            if len(len_raw) != 4:
+                return False, 0
+            hlen = struct.unpack("<I", len_raw)[0]
+            prefix_len = 12
+            hdr_encoding = "latin1" if major == 2 else "utf-8"
+        else:
+            return False, 0
+        if hlen < 1 or hlen > 1_048_576:
+            return False, 0
+        hdr_raw = member.read(hlen)
+        if len(hdr_raw) != hlen:
+            return False, 0
+        header = ast.literal_eval(hdr_raw.decode(hdr_encoding).strip())
+        if not isinstance(header, dict):
+            return False, 0
+        descr = header.get("descr")
+        fortran_order = header.get("fortran_order")
+        shape = header.get("shape")
+        if not isinstance(descr, str) or not isinstance(fortran_order, bool):
+            return False, 0
+        if not isinstance(shape, tuple) or any(
+            isinstance(dim, bool) or not isinstance(dim, int) or dim < 0 for dim in shape
+        ):
+            return False, 0
+        m = _NPY_DESCR_RE.fullmatch(descr.strip())
+        if m is None:
+            return False, 0
+        kind, itemsize = m.group(1), int(m.group(2))
+        if kind == "b" and itemsize != 1:
+            return False, 0
+        if kind in {"i", "u"} and itemsize not in {1, 2, 4, 8}:
+            return False, 0
+        if kind == "f" and itemsize not in {2, 4, 8, 16}:
+            return False, 0
+        if kind == "c" and itemsize not in {8, 16, 32}:
+            return False, 0
+        expected_data_bytes = math.prod(shape) * itemsize
+        if declared_size != prefix_len + hlen + expected_data_bytes:
+            return False, 0
+        actual_data_bytes = 0
+        while True:
+            chunk = member.read(65536)
+            if not chunk:
+                break
+            actual_data_bytes += len(chunk)
+            if actual_data_bytes > expected_data_bytes:
+                return False, 0
+        if actual_data_bytes != expected_data_bytes:
+            return False, 0
+        return True, expected_data_bytes
+    except (OSError, ValueError, SyntaxError, UnicodeDecodeError, struct.error, zipfile.BadZipFile, EOFError):
+        return False, 0
+
+
 def _validate_whisper_model_dir(model_dir: Path) -> bool:
     if not model_dir.is_dir() or model_dir.is_symlink():
         return False
@@ -3444,6 +5540,7 @@ def _validate_whisper_model_dir(model_dir: Path) -> bool:
     if not weight_files:
         return False
 
+    total_weight_tensor_bytes = 0
     for wpath in weight_files:
         try:
             wsize = wpath.stat().st_size
@@ -3458,15 +5555,31 @@ def _validate_whisper_model_dir(model_dir: Path) -> bool:
                     if not infos:
                         return False
                     saw_npy = False
+                    npz_data_bytes = 0
                     for info in infos:
                         with zf.open(info, "r") as member:
-                            head = member.read(6)
-                        if info.filename.endswith(".npy"):
-                            saw_npy = True
-                            if head[:6] != b"\x93NUMPY":
-                                return False
-                    if not saw_npy:
+                            if info.filename.endswith(".npy"):
+                                saw_npy = True
+                                ok_npy, npy_data_bytes = _validate_npy_stream(
+                                    member, info.file_size
+                                )
+                                if not ok_npy:
+                                    return False
+                                npz_data_bytes += npy_data_bytes
+                            else:
+                                seen_other = 0
+                                while True:
+                                    chunk = member.read(65536)
+                                    if not chunk:
+                                        break
+                                    seen_other += len(chunk)
+                                    if seen_other > info.file_size:
+                                        return False
+                                if seen_other != info.file_size:
+                                    return False
+                    if not saw_npy or npz_data_bytes <= 0:
                         return False
+                    total_weight_tensor_bytes += npz_data_bytes
             except (zipfile.BadZipFile, OSError, EOFError, ValueError):
                 return False
         else:
@@ -3488,12 +5601,24 @@ def _validate_whisper_model_dir(model_dir: Path) -> bool:
                 if not isinstance(header_obj, dict):
                     return False
                 data_bytes = wsize - 8 - hlen
+                tensor_count = 0
+                st_tensor_bytes = 0
+                intervals: list[tuple[int, int]] = []
                 for key, entry in header_obj.items():
                     if key == "__metadata__":
                         continue
                     if not isinstance(entry, Mapping):
                         return False
+                    dtype_raw = entry.get("dtype")
+                    shape_raw = entry.get("shape")
                     offsets = entry.get("data_offsets")
+                    if not isinstance(dtype_raw, str) or dtype_raw not in _SAFETENSORS_DTYPE_BYTES:
+                        return False
+                    if not isinstance(shape_raw, list) or any(
+                        isinstance(dim, bool) or not isinstance(dim, int) or dim < 0
+                        for dim in shape_raw
+                    ):
+                        return False
                     if not isinstance(offsets, list) or len(offsets) != 2:
                         return False
                     start_off, end_off = offsets[0], offsets[1]
@@ -3507,8 +5632,28 @@ def _validate_whisper_model_dir(model_dir: Path) -> bool:
                         or end_off > data_bytes
                     ):
                         return False
+                    expected_span = math.prod(shape_raw) * _SAFETENSORS_DTYPE_BYTES[dtype_raw]
+                    if (end_off - start_off) != expected_span:
+                        return False
+                    intervals.append((start_off, end_off))
+                    tensor_count += 1
+                    st_tensor_bytes += expected_span
+                if tensor_count == 0 or st_tensor_bytes <= 0:
+                    return False
+                intervals.sort()
+                cursor = 0
+                for s_off, e_off in intervals:
+                    if s_off != cursor:
+                        return False
+                    cursor = e_off
+                if cursor != data_bytes:
+                    return False
+                total_weight_tensor_bytes += st_tensor_bytes
             except (OSError, UnicodeDecodeError, ValueError, struct.error):
                 return False
+
+    if total_weight_tensor_bytes <= 0:
+        return False
 
     for jpath in model_dir.rglob("*.json"):
         if jpath == cfg_path:
@@ -3559,12 +5704,13 @@ class _StrictHttpsRedirectHandler(urllib.request.HTTPRedirectHandler):
         if literal_ip is not None and _is_non_public_ip(literal_ip):
             raise urllib.error.URLError("拒绝重定向到内网或保留地址。")
         try:
-            _verify_cloud_endpoint_dns(target)
+            pinned_target = _verify_cloud_endpoint_dns(target)
         except (ValueError, ApiError) as err:
             raise urllib.error.URLError(f"拒绝不安全的重定向目标: {err}") from err
         next_req = super().redirect_request(req, fp, code, msg, headers, newurl)
         if next_req is not None:
             setattr(next_req, "_whisper_redirect_hops", hops)
+            setattr(next_req, "_pinned_dns_target", pinned_target)
         return next_req
 
 
@@ -3708,6 +5854,9 @@ class WorkspaceIntelligenceHub:
         self._active_request_closables: dict[str, list[Any]] = {}
         self._cancelled_request_ids: deque[str] = deque(maxlen=256)
         self._cancelled_request_set: set[str] = set()
+        self._request_states: dict[str, str] = {}
+        self._committed_request_ids: deque[str] = deque(maxlen=256)
+        self._committed_request_set: set[str] = set()
         self._request_ctx = threading.local()
         self._db_lock = threading.RLock()
         self._visual_locks_guard = threading.Lock()
@@ -3781,6 +5930,21 @@ class WorkspaceIntelligenceHub:
             raise ValueError("request_id format is invalid")
         to_close: list[Any] = []
         with self._cancel_lock:
+            state = self._request_states.get(clean_id)
+            if state == "COMMITTED" or clean_id in self._committed_request_set:
+                return {
+                    "cancelled": False,
+                    "already_committed": True,
+                    "commit_in_progress": False,
+                    "request_id": clean_id,
+                }
+            if state == "COMMITTING":
+                return {
+                    "cancelled": False,
+                    "already_committed": False,
+                    "commit_in_progress": True,
+                    "request_id": clean_id,
+                }
             if clean_id not in self._cancelled_request_set:
                 if (
                     self._cancelled_request_ids.maxlen is not None
@@ -3790,6 +5954,7 @@ class WorkspaceIntelligenceHub:
                     self._cancelled_request_set.discard(evicted)
                 self._cancelled_request_ids.append(clean_id)
                 self._cancelled_request_set.add(clean_id)
+            self._request_states[clean_id] = "CANCELLED"
             ev = self._active_cancel_events.get(clean_id)
             if ev is not None:
                 ev.set()
@@ -3812,6 +5977,9 @@ class WorkspaceIntelligenceHub:
             ev = threading.Event()
             if request_id in self._cancelled_request_set:
                 ev.set()
+                self._request_states[request_id] = "CANCELLED"
+            else:
+                self._request_states[request_id] = "RUNNING"
             self._active_cancel_events[request_id] = ev
             return ev
 
@@ -3823,7 +5991,10 @@ class WorkspaceIntelligenceHub:
         if request_id is None:
             return False
         with self._cancel_lock:
-            return request_id in self._cancelled_request_set
+            return (
+                request_id in self._cancelled_request_set
+                or self._request_states.get(request_id) == "CANCELLED"
+            )
 
     def _raise_if_cancelled(
         self,
@@ -3834,12 +6005,51 @@ class WorkspaceIntelligenceHub:
         if self._is_request_cancelled(request_id, event):
             raise ApiError(HTTPStatus.CONFLICT, "REQUEST_CANCELLED", message)
 
+    def _enter_commit_or_raise_cancelled(
+        self,
+        request_id: str | None,
+        event: threading.Event | None,
+        message: str = "请求已取消。",
+    ) -> None:
+        if request_id is None:
+            return
+        with self._cancel_lock:
+            if (
+                (event is not None and event.is_set())
+                or request_id in self._cancelled_request_set
+                or self._request_states.get(request_id) == "CANCELLED"
+            ):
+                self._request_states[request_id] = "CANCELLED"
+                raise ApiError(HTTPStatus.CONFLICT, "REQUEST_CANCELLED", message)
+            self._request_states[request_id] = "COMMITTING"
+
+    def _finish_commit(self, request_id: str | None, *, succeeded: bool) -> None:
+        if request_id is None:
+            return
+        with self._cancel_lock:
+            if succeeded:
+                self._request_states[request_id] = "COMMITTED"
+                if request_id not in self._committed_request_set:
+                    if (
+                        self._committed_request_ids.maxlen is not None
+                        and len(self._committed_request_ids)
+                        >= self._committed_request_ids.maxlen
+                    ):
+                        evicted = self._committed_request_ids.popleft()
+                        self._committed_request_set.discard(evicted)
+                    self._committed_request_ids.append(request_id)
+                    self._committed_request_set.add(request_id)
+            elif self._request_states.get(request_id) == "COMMITTING":
+                self._request_states[request_id] = "RUNNING"
+
     def _end_cancellable_request(self, request_id: str | None) -> None:
         if request_id is None:
             return
         with self._cancel_lock:
             self._active_cancel_events.pop(request_id, None)
             self._active_request_closables.pop(request_id, None)
+            if self._request_states.get(request_id) != "COMMITTING":
+                self._request_states.pop(request_id, None)
 
     def _open_pinned_cloud_url(
         self,
@@ -7341,71 +9551,82 @@ class WorkspaceIntelligenceHub:
             ai_brief_updated = False
             kf_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
             os.chmod(kf_dir, 0o700)
-            os.replace(stage_dir, gen_dir)
             committed = False
+            commit_entered = False
             with self._db_lock:
+                self._raise_if_cancelled(
+                    clean_request_id, cancel_event, "已取消本次关键画面分析。"
+                )
                 conn = self._connect_write()
                 try:
-                    self._raise_if_cancelled(
+                    conn.execute("BEGIN IMMEDIATE")
+                    conn.execute(
+                        """
+                        INSERT INTO video_visual_analyses (
+                            video_id, source_hash, visual_summary_zh, visual_takeaways_json,
+                            frames_json, frame_count, informative_frame_count,
+                            provider, model, updated_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        ON CONFLICT(video_id) DO UPDATE SET
+                            source_hash = excluded.source_hash,
+                            visual_summary_zh = excluded.visual_summary_zh,
+                            visual_takeaways_json = excluded.visual_takeaways_json,
+                            frames_json = excluded.frames_json,
+                            frame_count = excluded.frame_count,
+                            informative_frame_count = excluded.informative_frame_count,
+                            provider = excluded.provider,
+                            model = excluded.model,
+                            updated_at = excluded.updated_at
+                        """,
+                        (
+                            video_id,
+                            source_hash,
+                            visual_summary_zh,
+                            takeaways_json,
+                            frames_json,
+                            len(hydrated_frames),
+                            informative_count,
+                            provider_label,
+                            model_label,
+                            updated_at,
+                        ),
+                    )
+                    brief_row = conn.execute(
+                        "SELECT obsidian_markdown FROM video_ai_briefs WHERE video_id = ?",
+                        (video_id,),
+                    ).fetchone()
+                    if brief_row is not None:
+                        analysis_obj = self._visual_analysis_from_row(
+                            conn.execute(
+                                "SELECT * FROM video_visual_analyses WHERE video_id = ?",
+                                (video_id,),
+                            ).fetchone(),
+                            video_id=video_id,
+                            project_root=self._project_root,
+                        )
+                        merged_md = self._inject_visual_section_into_markdown(
+                            str(brief_row["obsidian_markdown"] or ""),
+                            analysis_obj,
+                        )
+                        conn.execute(
+                            "UPDATE video_ai_briefs SET obsidian_markdown = ?, updated_at = ? WHERE video_id = ?",
+                            (merged_md, updated_at, video_id),
+                        )
+                        ai_brief_updated = True
+                    self._enter_commit_or_raise_cancelled(
                         clean_request_id, cancel_event, "已取消本次关键画面分析。"
                     )
-                    with conn:
-                        conn.execute(
-                            """
-                            INSERT INTO video_visual_analyses (
-                                video_id, source_hash, visual_summary_zh, visual_takeaways_json,
-                                frames_json, frame_count, informative_frame_count,
-                                provider, model, updated_at
-                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                            ON CONFLICT(video_id) DO UPDATE SET
-                                source_hash = excluded.source_hash,
-                                visual_summary_zh = excluded.visual_summary_zh,
-                                visual_takeaways_json = excluded.visual_takeaways_json,
-                                frames_json = excluded.frames_json,
-                                frame_count = excluded.frame_count,
-                                informative_frame_count = excluded.informative_frame_count,
-                                provider = excluded.provider,
-                                model = excluded.model,
-                                updated_at = excluded.updated_at
-                            """,
-                            (
-                                video_id,
-                                source_hash,
-                                visual_summary_zh,
-                                takeaways_json,
-                                frames_json,
-                                len(hydrated_frames),
-                                informative_count,
-                                provider_label,
-                                model_label,
-                                updated_at,
-                            ),
-                        )
-                        brief_row = conn.execute(
-                            "SELECT obsidian_markdown FROM video_ai_briefs WHERE video_id = ?",
-                            (video_id,),
-                        ).fetchone()
-                        if brief_row is not None:
-                            analysis_obj = self._visual_analysis_from_row(
-                                conn.execute(
-                                    "SELECT * FROM video_visual_analyses WHERE video_id = ?",
-                                    (video_id,),
-                                ).fetchone(),
-                                video_id=video_id,
-                                project_root=self._project_root,
-                            )
-                            merged_md = self._inject_visual_section_into_markdown(
-                                str(brief_row["obsidian_markdown"] or ""),
-                                analysis_obj,
-                            )
-                            conn.execute(
-                                "UPDATE video_ai_briefs SET obsidian_markdown = ?, updated_at = ? WHERE video_id = ?",
-                                (merged_md, updated_at, video_id),
-                            )
-                            ai_brief_updated = True
+                    commit_entered = True
+                    os.replace(stage_dir, gen_dir)
+                    conn.commit()
                     committed = True
+                    self._finish_commit(clean_request_id, succeeded=True)
                     self._cleanup_stale_keyframe_generations_locked(conn, video_id)
                 except BaseException:
+                    with contextlib.suppress(sqlite3.Error):
+                        conn.rollback()
+                    if commit_entered and not committed:
+                        self._finish_commit(clean_request_id, succeeded=False)
                     if not committed and gen_dir.exists():
                         shutil.rmtree(gen_dir, ignore_errors=True)
                     raise
@@ -9472,6 +11693,9 @@ class WorkspaceIntelligenceHub:
             "key_takeaways_zh 中的每一条、action_items_zh 中的每一条都必须附带对应的 [E1]..[En] 引用标记；"
             "没有有效引用支撑的句子或条目禁止输出。"
             "如果用户问题询问具体数值、差值、指标、时间或跨来源对比结果，必须优先在 answer_zh 开头直接给出原文精确数据与对应 [E#] 引用，再补充方法或边界说明；禁止只谈局限性而遗漏核心数值答案。"
+            "若问题包含多个子问（例如数值、时间及边界或因果局限性），answer_zh 正文必须逐一完整作答，不得把其中任何一项（尤其是因果推断或测量局限性结论）只留在 key_takeaways_zh 中。"
+            "若用户明确要求按条或用若干独立句子逐一回答多个子问，answer_zh 必须严格对应输出完整句数，每句独立附带精确 [E#] 引用且只陈述该 [E#] 原文直接给出的读数或结论，不要在同一句里自行心算加减差值或混入未被引用的其他时段比较。"
+            "引用标记 [E#] 请统一放在对应句子或分句末尾（例如“上午十点两处相差 8°C [E1]。”），不要只把 [E#] 放在句首引导词后而让逗号后的核心数值缺少引用。"
             "如果候选证据不足以直接回答问题，或只是字面无关/缺乏核心依据，必须把 answerable 设为布尔值 false 并保持 citations 为空数组，严禁硬凑或编造。"
             "严禁编造候选列表之外的编号或时间戳。\n"
             "输出 JSON 契约：\n"
@@ -9672,6 +11896,88 @@ class WorkspaceIntelligenceHub:
                 grade_tracker=fact_grades,
                 session_excerpts=cited_session_excerpts,
             )
+            if answer_zh and takeaways:
+                _PROMOTION_METRIC_FAMILIES: tuple[tuple[str, ...], ...] = (
+                    ("温差", "相差", "差值", "温度差"),
+                    ("增速", "增长率", "同比", "环比", "涨幅", "降幅"),
+                    ("营收", "收入"),
+                    ("利润", "盈利", "毛利", "净利"),
+                    ("成本", "费用", "开销"),
+                    ("售价", "价格", "单价", "客单价"),
+                )
+                asked_metric_terms: tuple[str, ...] = ()
+                for fam_terms in _PROMOTION_METRIC_FAMILIES:
+                    if any(mt in question for mt in fam_terms):
+                        asked_metric_terms = fam_terms
+                        break
+
+                def _append_promoted_takeaway(tk: str) -> None:
+                    nonlocal answer_zh
+                    body_tk = tk.strip()
+                    if not body_tk:
+                        return
+                    sep = "" if answer_zh[-1] in "。！？!?.：\n" else "。"
+                    end_mark = "" if body_tk[-1] in "。！？!?." else "。"
+                    answer_zh = f"{answer_zh}{sep}{body_tk}{end_mark}".strip()
+
+                def _answer_has_period_quantity(body: str, period_words: tuple[str, ...]) -> bool:
+                    for sent in re.split(r"[。！？!?；;\n]+", body):
+                        if (
+                            any(pw in sent for pw in period_words)
+                            and any(
+                                f.kind in {"measure", "pct", "cur"}
+                                for f in _extract_typed_facts(sent, is_claim=True)
+                            )
+                            and (
+                                not asked_metric_terms
+                                or any(mt in sent for mt in asked_metric_terms)
+                            )
+                        ):
+                            return True
+                    return False
+
+                def _pick_period_takeaway(period_words: tuple[str, ...]) -> str | None:
+                    for tk_item in takeaways:
+                        if (
+                            any(pw in tk_item for pw in period_words)
+                            and any(
+                                f"E{num}" in valid_labels
+                                for num in _extract_e_ref_nums(tk_item)
+                            )
+                            and any(
+                                f.kind in {"measure", "pct", "cur"}
+                                for f in _extract_typed_facts(tk_item, is_claim=True)
+                            )
+                            and (
+                                not asked_metric_terms
+                                or any(mt in tk_item for mt in asked_metric_terms)
+                            )
+                        ):
+                            return tk_item
+                    return None
+
+                if "因果" in question and "因果" not in answer_zh:
+                    for tk_item in takeaways:
+                        if (
+                            "因果" in tk_item
+                            and any(
+                                f"E{num}" in valid_labels
+                                for num in _extract_e_ref_nums(tk_item)
+                            )
+                        ):
+                            _append_promoted_takeaway(tk_item)
+                            break
+                if (
+                    ("午间" in question or "中午" in question)
+                    and not _answer_has_period_quantity(answer_zh, ("午间", "中午"))
+                ):
+                    picked_noon = _pick_period_takeaway(("午间", "中午"))
+                    if picked_noon is not None:
+                        _append_promoted_takeaway(picked_noon)
+                if "上午" in question and not _answer_has_period_quantity(answer_zh, ("上午",)):
+                    picked_morning = _pick_period_takeaway(("上午",))
+                    if picked_morning is not None:
+                        _append_promoted_takeaway(picked_morning)
             actions = _filter_ungrounded_items(
                 actions,
                 valid_labels,
@@ -9776,31 +12082,46 @@ class WorkspaceIntelligenceHub:
                 clean_request_id, cancel_event, "已取消本次跨来源提问。"
             )
             conn = self._connect_write()
+            committed = False
+            commit_entered = False
             try:
-                with conn:
-                    conn.execute(
-                        """
-                        INSERT INTO research_qa_sessions (
-                            session_id, question, answer_zh, key_takeaways_json,
-                            action_items_json, citations_json, video_count,
-                            provider, model, obsidian_markdown, created_at, scope_json
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                        """,
-                        (
-                            session_id,
-                            question,
-                            answer_zh,
-                            json.dumps(takeaways, ensure_ascii=False),
-                            json.dumps(actions, ensure_ascii=False),
-                            json.dumps(hydrated_citations, ensure_ascii=False),
-                            len(distinct_vids),
-                            provider_label,
-                            model_label,
-                            obsidian_md,
-                            created_at,
-                            json.dumps(scope_meta, ensure_ascii=False),
-                        ),
-                    )
+                conn.execute("BEGIN IMMEDIATE")
+                conn.execute(
+                    """
+                    INSERT INTO research_qa_sessions (
+                        session_id, question, answer_zh, key_takeaways_json,
+                        action_items_json, citations_json, video_count,
+                        provider, model, obsidian_markdown, created_at, scope_json
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        session_id,
+                        question,
+                        answer_zh,
+                        json.dumps(takeaways, ensure_ascii=False),
+                        json.dumps(actions, ensure_ascii=False),
+                        json.dumps(hydrated_citations, ensure_ascii=False),
+                        len(distinct_vids),
+                        provider_label,
+                        model_label,
+                        obsidian_md,
+                        created_at,
+                        json.dumps(scope_meta, ensure_ascii=False),
+                    ),
+                )
+                self._enter_commit_or_raise_cancelled(
+                    clean_request_id, cancel_event, "已取消本次跨来源提问。"
+                )
+                commit_entered = True
+                conn.commit()
+                committed = True
+                self._finish_commit(clean_request_id, succeeded=True)
+            except BaseException:
+                with contextlib.suppress(sqlite3.Error):
+                    conn.rollback()
+                if commit_entered and not committed:
+                    self._finish_commit(clean_request_id, succeeded=False)
+                raise
             finally:
                 conn.close()
 
@@ -12073,9 +14394,15 @@ class WorkspaceIntelligenceHub:
                 continue
             clean_md_lines.append(line)
         obsidian_md = "\n".join(clean_md_lines).rstrip() + "\n"
+        source_video_ids = [
+            str(item.get("video_id") or "").strip()
+            for item in top_items
+            if str(item.get("video_id") or "").strip()
+        ]
         stored_funnel_payload: dict[str, object] = {
             **funnel_stats,
             "window": window_meta,
+            "source_video_ids": source_video_ids,
         }
 
         with self._db_lock:
@@ -13423,6 +15750,138 @@ class WorkspaceIntelligenceHub:
             lines.append(body)
         return "\n".join(lines).rstrip()
 
+    @staticmethod
+    def _extract_research_session_video_ids(dto: Mapping[str, Any]) -> set[str]:
+        vids: set[str] = set()
+        raw_citations = dto.get("citations")
+        if isinstance(raw_citations, Sequence) and not isinstance(raw_citations, (str, bytes)):
+            for item in raw_citations:
+                if isinstance(item, Mapping):
+                    vid = str(item.get("video_id") or "").strip()
+                    if vid:
+                        vids.add(vid)
+        raw_scope = dto.get("scope")
+        if isinstance(raw_scope, Mapping):
+            raw_vids = raw_scope.get("video_ids")
+            if isinstance(raw_vids, Sequence) and not isinstance(raw_vids, (str, bytes)):
+                for raw_vid in raw_vids:
+                    vid = str(raw_vid or "").strip()
+                    if vid:
+                        vids.add(vid)
+            for key in ("covered_sources", "related_excerpts"):
+                items = raw_scope.get(key)
+                if isinstance(items, Sequence) and not isinstance(items, (str, bytes)):
+                    for item in items:
+                        if isinstance(item, Mapping):
+                            vid = str(item.get("video_id") or "").strip()
+                            if vid:
+                                vids.add(vid)
+        return vids
+
+    @staticmethod
+    def _is_research_session_within_scope(
+        dto: Mapping[str, Any],
+        allowed_video_ids: set[str],
+        allowed_titles_lower: set[str],
+    ) -> bool:
+        """Fail-closed check: every provenance item & wikilink in a scoped session MUST resolve inside allowed_video_ids."""
+        if not allowed_video_ids:
+            return False
+        cite_and_related_vids: set[str] = set()
+        scope_only_vids: set[str] = set()
+
+        raw_citations = dto.get("citations")
+        if raw_citations is not None:
+            if not isinstance(raw_citations, Sequence) or isinstance(
+                raw_citations, (str, bytes)
+            ):
+                return False
+            for item in raw_citations:
+                if not isinstance(item, Mapping):
+                    return False
+                raw_vid = item.get("video_id")
+                vid = raw_vid.strip() if isinstance(raw_vid, str) else ""
+                if not vid or vid not in allowed_video_ids:
+                    return False
+                cite_and_related_vids.add(vid)
+
+        covered_vids: set[str] = set()
+        covered_raw_count = 0
+        raw_scope = dto.get("scope")
+        if raw_scope is not None:
+            if not isinstance(raw_scope, Mapping):
+                return False
+            raw_vids = raw_scope.get("video_ids")
+            if raw_vids is not None:
+                if not isinstance(raw_vids, Sequence) or isinstance(
+                    raw_vids, (str, bytes)
+                ):
+                    return False
+                for raw_vid in raw_vids:
+                    vid = raw_vid.strip() if isinstance(raw_vid, str) else ""
+                    if not vid or vid not in allowed_video_ids:
+                        return False
+                    scope_only_vids.add(vid)
+            for key in ("covered_sources", "related_excerpts"):
+                items = raw_scope.get(key)
+                if items is not None:
+                    if not isinstance(items, Sequence) or isinstance(items, (str, bytes)):
+                        return False
+                    for item in items:
+                        if not isinstance(item, Mapping):
+                            return False
+                        raw_vid = item.get("video_id")
+                        vid = raw_vid.strip() if isinstance(raw_vid, str) else ""
+                        if not vid or vid not in allowed_video_ids:
+                            return False
+                        if key == "covered_sources":
+                            covered_raw_count += 1
+                            if vid in covered_vids:
+                                return False
+                            covered_vids.add(vid)
+                            scope_only_vids.add(vid)
+                        else:
+                            cite_and_related_vids.add(vid)
+            declared_covered = raw_scope.get("covered_source_count")
+            if (
+                isinstance(declared_covered, int)
+                and not isinstance(declared_covered, bool)
+                and declared_covered > 0
+                and (len(covered_vids) < declared_covered or covered_raw_count < declared_covered)
+            ):
+                return False
+
+        declared_video_count = dto.get("video_count")
+        if (
+            isinstance(declared_video_count, int)
+            and not isinstance(declared_video_count, bool)
+            and declared_video_count > 0
+            and len(cite_and_related_vids) < declared_video_count
+        ):
+            return False
+
+        all_verified = cite_and_related_vids | scope_only_vids
+        if not all_verified or not all_verified.issubset(allowed_video_ids):
+            return False
+
+        md = str(dto.get("obsidian_markdown") or "")
+        raw_md = str(dto.get("raw_obsidian_markdown") or "")
+        texts_to_scan: list[str] = [
+            md,
+            raw_md,
+            str(dto.get("answer_zh") or ""),
+        ]
+        for list_field in ("key_takeaways_zh", "action_items_zh"):
+            raw_list = dto.get(list_field)
+            if isinstance(raw_list, Sequence) and not isinstance(raw_list, (str, bytes)):
+                texts_to_scan.extend(str(item or "") for item in raw_list)
+        for text_block in texts_to_scan:
+            for raw_target in re.findall(r"\[\[([^\]]+)\]\]", text_block):
+                base_target = raw_target.split("|", 1)[0].split("#", 1)[0].strip().lower()
+                if not base_target or base_target not in allowed_titles_lower:
+                    return False
+        return True
+
     def build_obsidian_vault_zip(
         self,
         *,
@@ -13447,30 +15906,6 @@ class WorkspaceIntelligenceHub:
 
         briefs_map = self.get_video_briefs_map()
         videos_by_id = {v.video_id: v for v in self._load_all_videos()}
-        grouped_topics = self._collect_topic_brief_entries()
-
-        ordered_topic_names: list[str] = []
-        for t in self._repository.list_topics():
-            t_clean = t.name.strip()
-            if (
-                t.lifecycle is TopicLifecycle.ACTIVE
-                and t_clean
-                and grouped_topics.get(t_clean)
-                and t_clean not in ordered_topic_names
-            ):
-                ordered_topic_names.append(t_clean)
-        canonical_clusters = sorted(
-            {
-                str(b.get("topic_cluster_zh") or "").strip()
-                for b in briefs_map.values()
-                if not b.get("is_short_noise")
-                and str(b.get("topic_cluster_zh") or "").strip()
-            },
-            key=lambda name: (-len(grouped_topics.get(name, ())), name),
-        )
-        for c_name in canonical_clusters:
-            if grouped_topics.get(c_name) and c_name not in ordered_topic_names:
-                ordered_topic_names.append(c_name)
 
         if clean_scope == "all":
             selected_briefs = [
@@ -13494,6 +15929,86 @@ class WorkspaceIntelligenceHub:
             ),
             reverse=True,
         )
+        allowed_video_ids = {
+            str(b.get("video_id") or "").strip()
+            for b in selected_briefs
+            if str(b.get("video_id") or "").strip()
+        }
+        allowed_titles_lower: set[str] = set()
+        for vid in allowed_video_ids:
+            allowed_titles_lower.add(vid.lower())
+            video_obj = videos_by_id.get(vid)
+            raw_title = (video_obj.title if video_obj is not None else "") or ""
+            if raw_title.strip():
+                allowed_titles_lower.add(raw_title.strip().lower())
+            allowed_titles_lower.add(
+                _safe_obsidian_title(raw_title or vid).strip().lower()
+            )
+
+        all_grouped_topics = self._collect_topic_brief_entries()
+        if clean_scope != "all":
+            grouped_topics = {
+                t_name: scoped_entries
+                for t_name, entries in all_grouped_topics.items()
+                if (
+                    scoped_entries := [
+                        item
+                        for item in entries
+                        if str(item.get("video_id") or "").strip() in allowed_video_ids
+                    ]
+                )
+            }
+        else:
+            grouped_topics = all_grouped_topics
+
+        ordered_topic_names: list[str] = []
+        for t in self._repository.list_topics():
+            t_clean = t.name.strip()
+            if (
+                t.lifecycle is TopicLifecycle.ACTIVE
+                and t_clean
+                and grouped_topics.get(t_clean)
+                and t_clean not in ordered_topic_names
+            ):
+                ordered_topic_names.append(t_clean)
+        cluster_source = (
+            selected_briefs if clean_scope != "all" else briefs_map.values()
+        )
+        canonical_clusters = sorted(
+            {
+                str(b.get("topic_cluster_zh") or "").strip()
+                for b in cluster_source
+                if not b.get("is_short_noise")
+                and str(b.get("topic_cluster_zh") or "").strip()
+            },
+            key=lambda name: (-len(grouped_topics.get(name, ())), name),
+        )
+        for c_name in canonical_clusters:
+            if grouped_topics.get(c_name) and c_name not in ordered_topic_names:
+                ordered_topic_names.append(c_name)
+
+        disallowed_titles_lower: set[str] = set()
+        disallowed_topic_titles_lower: set[str] = set()
+        if clean_scope != "all":
+            for vid in set(videos_by_id) | set(briefs_map):
+                if vid in allowed_video_ids:
+                    continue
+                disallowed_titles_lower.add(vid.lower())
+                v_obj = videos_by_id.get(vid)
+                raw_t = (v_obj.title if v_obj is not None else "") or ""
+                if raw_t.strip():
+                    disallowed_titles_lower.add(raw_t.strip().lower())
+                disallowed_titles_lower.add(
+                    _safe_obsidian_title(raw_t or vid).strip().lower()
+                )
+            for t_name in all_grouped_topics:
+                if t_name in grouped_topics:
+                    continue
+                if t_name.strip():
+                    disallowed_topic_titles_lower.add(t_name.strip().lower())
+                disallowed_topic_titles_lower.add(
+                    _safe_obsidian_title(t_name).strip().lower()
+                )
 
         weekly_rows: list[dict[str, str]] = []
         qa_rows: list[dict[str, Any]] = []
@@ -13555,6 +16070,121 @@ class WorkspaceIntelligenceHub:
                         funnel_stats=w_funnel,
                         delta=w_delta,
                     )
+                    if clean_scope != "all":
+                        try:
+                            raw_picks = json.loads(str(wrow["must_watch_picks_json"]))
+                        except (ValueError, KeyError, IndexError):
+                            raw_picks = []
+                        if not isinstance(raw_picks, list) or not raw_picks:
+                            continue
+                        pick_video_ids = {
+                            str(p.get("video_id") or "").strip()
+                            for p in raw_picks
+                            if isinstance(p, Mapping) and str(p.get("video_id") or "").strip()
+                        }
+                        if (
+                            len(pick_video_ids) != len(raw_picks)
+                            or not pick_video_ids.issubset(allowed_video_ids)
+                        ):
+                            continue
+                        raw_window = (
+                            w_raw_funnel.get("window")
+                            if isinstance(w_raw_funnel, Mapping)
+                            else None
+                        )
+                        raw_in_window = (
+                            raw_window.get("in_window_count")
+                            if isinstance(raw_window, Mapping)
+                            else None
+                        )
+                        has_window_count = (
+                            isinstance(raw_in_window, (int, float))
+                            and not isinstance(raw_in_window, bool)
+                        )
+                        if (
+                            isinstance(raw_in_window, (int, float))
+                            and not isinstance(raw_in_window, bool)
+                        ):
+                            in_window_count = int(raw_in_window)
+                        else:
+                            in_window_count = 0
+                        raw_mw = w_funnel.get("must_watch_count")
+                        raw_ws = w_funnel.get("worth_skimming_count")
+                        raw_skimming = w_funnel.get("worth_skimming_count")
+                        funnel_non_short_count = (
+                            (
+                                int(raw_mw)
+                                if isinstance(raw_mw, (int, float))
+                                and not isinstance(raw_mw, bool)
+                                else 0
+                            )
+                            + (
+                                int(raw_ws)
+                                if isinstance(raw_ws, (int, float))
+                                and not isinstance(raw_ws, bool)
+                                else 0
+                            )
+                        )
+                        raw_source_vids = (
+                            w_raw_funnel.get("source_video_ids")
+                            if isinstance(w_raw_funnel, Mapping)
+                            else None
+                        )
+                        if isinstance(raw_source_vids, list):
+                            source_vids = {
+                                str(vid or "").strip()
+                                for vid in raw_source_vids
+                                if str(vid or "").strip()
+                            }
+                            expected_min_sources = (
+                                min(12, max(0, in_window_count))
+                                if has_window_count
+                                else min(12, max(0, funnel_non_short_count))
+                            )
+                            if (
+                                len(source_vids) != len(raw_source_vids)
+                                or (expected_min_sources > 0 and len(source_vids) < expected_min_sources)
+                                or not pick_video_ids.issubset(source_vids)
+                                or not source_vids.issubset(allowed_video_ids)
+                            ):
+                                continue
+                        else:
+                            # Legacy weekly brief rows without immutable source_video_ids provenance:
+                            # fail closed whenever truncation/reclassification could hide out-of-scope docs.
+                            if clean_scope == "must_watch":
+                                if (
+                                    isinstance(raw_skimming, (int, float))
+                                    and not isinstance(raw_skimming, bool)
+                                    and int(raw_skimming) > 0
+                                ):
+                                    continue
+                            if len(raw_picks) >= 6:
+                                continue
+                            if (
+                                in_window_count > len(raw_picks)
+                                or funnel_non_short_count > len(raw_picks)
+                            ):
+                                continue
+                            if any(
+                                not b.get("is_short_noise")
+                                and str(b.get("video_id") or "").strip() not in allowed_video_ids
+                                for b in briefs_map.values()
+                            ):
+                                continue
+                        has_disallowed_link = False
+                        for md_probe in (raw_md, synced_w_md):
+                            for raw_target in re.findall(r"\[\[([^\]]+)\]\]", md_probe):
+                                target_key = raw_target.split("|", 1)[0].split("#", 1)[0].strip().lower()
+                                if (
+                                    target_key in disallowed_titles_lower
+                                    or target_key in disallowed_topic_titles_lower
+                                ):
+                                    has_disallowed_link = True
+                                    break
+                            if has_disallowed_link:
+                                break
+                        if has_disallowed_link:
+                            continue
                     weekly_rows.append(
                         {
                             "brief_id": str(wrow["brief_id"]),
@@ -13568,6 +16198,13 @@ class WorkspaceIntelligenceHub:
                     "FROM research_qa_sessions ORDER BY created_at DESC, rowid DESC"
                 ).fetchall():
                     dto = self._row_to_research_session_dto(qrow)
+                    if clean_scope != "all":
+                        dto_with_raw = dict(dto)
+                        dto_with_raw["raw_obsidian_markdown"] = str(qrow["obsidian_markdown"] or "")
+                        if not self._is_research_session_within_scope(
+                            dto_with_raw, allowed_video_ids, allowed_titles_lower
+                        ):
+                            continue
                     md = str(dto.get("obsidian_markdown") or "").strip()
                     if md:
                         qa_rows.append(
@@ -14091,7 +16728,12 @@ class WorkspaceIntelligenceHub:
 
     @staticmethod
     def _build_whisper_https_opener() -> urllib.request.OpenerDirector:
-        return urllib.request.build_opener(_StrictHttpsRedirectHandler())
+        return urllib.request.build_opener(
+            urllib.request.ProxyHandler({}),
+            _RejectHttpHandler(),
+            _PinnedHTTPSHandler(),
+            _StrictHttpsRedirectHandler(),
+        )
 
     def _download_hf_repo_via_urllib(
         self,
@@ -14100,12 +16742,14 @@ class WorkspaceIntelligenceHub:
         model_id: str,
         staging_dir: Path,
         report: Callable[[dict[str, object]], None],
+        budget_state: dict[str, int] | None = None,
     ) -> None:
         if endpoint not in {"https://hf-mirror.com", "https://huggingface.co"}:
             raise ValueError("Unsupported Whisper model endpoint")
         if re.fullmatch(r"[A-Za-z0-9._-]+/[A-Za-z0-9._-]+", model_id) is None:
             raise ValueError("Invalid Whisper model repository id")
 
+        shared_budget = budget_state if budget_state is not None else {"downloaded_bytes": 0}
         opener = self._build_whisper_https_opener()
         meta_url = f"{endpoint}/api/models/{model_id}"
         meta_req = urllib.request.Request(
@@ -14153,7 +16797,6 @@ class WorkspaceIntelligenceHub:
 
         staging_root = staging_dir.resolve()
         total_files = len(selected)
-        cumulative_bytes = 0
         report(
             {
                 "total_files": total_files,
@@ -14165,6 +16808,8 @@ class WorkspaceIntelligenceHub:
         )
 
         for idx, filename in enumerate(selected, start=1):
+            if shared_budget["downloaded_bytes"] >= MAX_WHISPER_TOTAL_BYTES:
+                raise RuntimeError("模型仓库总下载大小超出允许上限。")
             dest = (staging_root / filename).resolve()
             if not dest.is_relative_to(staging_root) or dest == staging_root:
                 raise ValueError("Unsafe repository file path")
@@ -14210,7 +16855,10 @@ class WorkspaceIntelligenceHub:
                             raise RuntimeError("模型响应头 Content-Length 无效。")
                         if expected_len > MAX_WHISPER_SINGLE_FILE_BYTES:
                             raise RuntimeError("单个模型文件超出允许上限。")
-                        if cumulative_bytes + expected_len > MAX_WHISPER_TOTAL_BYTES:
+                        if (
+                            shared_budget["downloaded_bytes"] + expected_len
+                            > MAX_WHISPER_TOTAL_BYTES
+                        ):
                             raise RuntimeError("模型仓库总下载大小超出允许上限。")
                     if expected_len:
                         report({"completed_bytes": 0, "total_bytes": expected_len})
@@ -14219,14 +16867,30 @@ class WorkspaceIntelligenceHub:
                     last_reported_bytes = 0
                     with part_path.open("wb") as handle:
                         while True:
-                            chunk = file_resp.read(64 * 1024)
+                            remaining_single = MAX_WHISPER_SINGLE_FILE_BYTES - written
+                            remaining_total = (
+                                MAX_WHISPER_TOTAL_BYTES - shared_budget["downloaded_bytes"]
+                            )
+                            remaining = min(remaining_single, remaining_total)
+                            if remaining <= 0:
+                                probe = file_resp.read(1)
+                                if probe:
+                                    shared_budget["downloaded_bytes"] += len(probe)
+                                    if written + len(probe) > MAX_WHISPER_SINGLE_FILE_BYTES:
+                                        raise RuntimeError("单个模型权重文件超出允许上限。")
+                                    raise RuntimeError("模型仓库总下载大小超出允许上限。")
+                                break
+                            chunk = file_resp.read(min(64 * 1024, remaining))
                             if not chunk:
                                 break
                             written += len(chunk)
-                            cumulative_bytes += len(chunk)
+                            shared_budget["downloaded_bytes"] += len(chunk)
                             if written > MAX_WHISPER_SINGLE_FILE_BYTES:
                                 raise RuntimeError("单个模型权重文件超出允许上限。")
-                            if cumulative_bytes > MAX_WHISPER_TOTAL_BYTES:
+                            if (
+                                shared_budget["downloaded_bytes"]
+                                > MAX_WHISPER_TOTAL_BYTES
+                            ):
                                 raise RuntimeError("模型仓库总下载大小超出允许上限。")
                             handle.write(chunk)
                             now_mono = time.monotonic()
@@ -14273,79 +16937,31 @@ class WorkspaceIntelligenceHub:
         mirror: str,
         report: Callable[[dict[str, object]], None],
     ) -> Path:
-        use_hf_hub = True
-        HfApi: Any = None
-        hf_hub_download: Any = None
-        try:
-            from huggingface_hub import (  # type: ignore[import-not-found]
-                HfApi as _HfApi,
-            )
-            from huggingface_hub import (
-                hf_hub_download as _hf_hub_download,
-            )
-            HfApi = _HfApi
-            hf_hub_download = _hf_hub_download
-        except ModuleNotFoundError:
-            use_hf_hub = False
-
         endpoints = _WHISPER_MIRROR_ORDER[mirror]
         models_root = self._project_root / ".local-transcription" / "models"
         models_root.mkdir(mode=0o700, parents=True, exist_ok=True)
         target_dir = models_root / slug
         last_error: BaseException | None = None
+        budget_state: dict[str, int] = {"downloaded_bytes": 0}
+        min_valid_repo_bytes = 12  # config.json (>=2B) + minimal weight file (>=10B)
 
         for endpoint in endpoints:
+            if (
+                MAX_WHISPER_TOTAL_BYTES - budget_state["downloaded_bytes"]
+                < min_valid_repo_bytes
+            ):
+                break
             staging_dir = models_root / f".staging-{slug}-{uuid.uuid4().hex[:12]}"
             staging_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
             report({"mirror_used": endpoint, "current_file": f"连接 {endpoint}…"})
             try:
-                if use_hf_hub and HfApi is not None and hf_hub_download is not None:
-                    api = HfApi(endpoint=endpoint)
-                    repo_files = [
-                        str(name)
-                        for name in api.list_repo_files(repo_id=model_id, repo_type="model")
-                        if isinstance(name, str)
-                        and _SAFE_HF_REPO_FILE_RE.fullmatch(name) is not None
-                        and ".." not in name.split("/")
-                    ]
-                    selected = [
-                        name
-                        for name in repo_files
-                        if name == "config.json"
-                        or name.endswith((".safetensors", ".npz", ".json", ".tiktoken", ".txt"))
-                    ]
-                    if len(selected) > MAX_WHISPER_REPO_FILES:
-                        raise RuntimeError("模型仓库文件数量超出安全限制。")
-                    if "config.json" not in selected or not any(
-                        name.endswith((".safetensors", ".npz")) for name in selected
-                    ):
-                        raise RuntimeError("模型仓库缺少必要的权重或配置文件。")
-                    total_files = len(selected)
-                    report({"total_files": total_files, "completed_files": 0, "percent": 2})
-                    for idx, filename in enumerate(selected, start=1):
-                        report(
-                            {
-                                "current_file": filename,
-                                "completed_files": idx - 1,
-                                "total_files": total_files,
-                                "percent": min(95, max(2, round(((idx - 1) * 95) / total_files))),
-                            }
-                        )
-                        hf_hub_download(
-                            repo_id=model_id,
-                            filename=filename,
-                            repo_type="model",
-                            local_dir=str(staging_dir),
-                            local_files_only=False,
-                            endpoint=endpoint,
-                        )
-                else:
-                    self._download_hf_repo_via_urllib(
-                        endpoint=endpoint,
-                        model_id=model_id,
-                        staging_dir=staging_dir,
-                        report=report,
-                    )
+                self._download_hf_repo_via_urllib(
+                    endpoint=endpoint,
+                    model_id=model_id,
+                    staging_dir=staging_dir,
+                    report=report,
+                    budget_state=budget_state,
+                )
                 report({"state": "verifying", "current_file": "校验模型权重…", "percent": 98})
                 if not _validate_whisper_model_dir(staging_dir):
                     raise RuntimeError("下载的模型权重校验失败（文件损坏或截断），已自动清理并拒绝启用。")
@@ -14356,6 +16972,12 @@ class WorkspaceIntelligenceHub:
             except Exception as err:  # noqa: BLE001
                 last_error = err
                 shutil.rmtree(staging_dir, ignore_errors=True)
+                if (
+                    MAX_WHISPER_TOTAL_BYTES - budget_state["downloaded_bytes"]
+                    < min_valid_repo_bytes
+                    or "总下载大小超出允许上限" in str(err)
+                ):
+                    break
                 continue
 
         raise RuntimeError(
