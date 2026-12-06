@@ -1091,6 +1091,65 @@ _CN_NUM_UNITS: dict[str, int] = {
 _IDIOMATIC_ONE_PREFIX_RE = re.compile(
     r"^(?:一直|一般|一起|一定|一些|一面|一方面|一系列|一切|一向|一共|一旦|万一|一下|一下子|一刻|一口气|一贯|一再|一律|一并|一致|一人(?:公司|企业|团队|创业)|一家(?:人|之言)|一步(?:到位|步)|一点(?:点|儿)|一种(?:方式|方法|模式|机制))"
 )
+_REFERENTIAL_ONE_PREFIX_CHARS: frozenset[str] = frozenset(
+    {
+        "同",
+        "唯",
+        "统",
+        "单",
+        "任",
+        "某",
+        "每",
+        "另",
+        "这",
+        "那",
+        "该",
+        "此",
+        "下",
+        "上",
+        "前",
+        "后",
+        "进",
+        "退",
+        "更",
+        "逐",
+        "归",
+    }
+)
+_NON_CLASSIFIER_UNIT_COMPOUND_MAP: dict[str, re.Pattern[str]] = {
+    "位": re.compile(r"^位(?:置|点|数|小数|于|次|移|差|面)"),
+    "部": re.compile(r"^部(?:分|门|署|件|位|队)"),
+    "条": re.compile(r"^条(?:件|款|例|目|理|纹)"),
+    "项": re.compile(r"^项(?:目)"),
+    "口": re.compile(r"^口(?:径|碑|气|吻|号|头|味)"),
+    "处": re.compile(r"^处(?:理|于|境|所|方|分|置)"),
+    "单": re.compile(r"^单(?:位|元|独|纯|一|日|次|个|项|侧|向|边|调|薄|据|词)"),
+    "名": re.compile(r"^名(?:称|字|单|义|额|目|词|声|片)"),
+    "间": re.compile(r"^间(?:隔|接|断|歇|隙|距)"),
+    "成": re.compile(r"^成(?:本|果|功|分|长|员|立|绩|熟|因|效|交|品|套)"),
+    "回": re.compile(r"^回(?:答|复|顾|报|归|收|落|升|响|溯|避|退|滚|传)"),
+    "所": re.compile(r"^所(?:以|有|在|谓|属|需|得|述|示|载|致|见)"),
+    "支": re.compile(r"^支(?:持|撑|付|出|配|柱)"),
+    "本": re.compile(r"^本(?:身|质|地|土|次|轮|文|来|领)"),
+    "日": re.compile(r"^日(?:照|期|常|志|历|程|均)"),
+    "天": re.compile(r"^天(?:气|然|生|空|花|平)"),
+    "周": re.compile(r"^周(?:期|边|围|密|全|转|年)"),
+    "月": re.compile(r"^月(?:度|份|均|报|亮)"),
+    "年": re.compile(r"^年(?:度|份|轻|龄|代|均|报|限)"),
+    "笔": re.compile(r"^笔(?:记|者|画)"),
+    "页": re.compile(r"^页(?:面|签|码)"),
+    "篇": re.compile(r"^篇(?:幅|章)"),
+    "份": re.compile(r"^份(?:额)"),
+    "次": re.compile(r"^次(?:序|要|级|日)"),
+    "步": re.compile(r"^步(?:骤|调|伐|入|行)"),
+    "座": re.compile(r"^座(?:标|位|谈|舱)"),
+    "折": re.compile(r"^折(?:射|扣|叠|中|合|损|旧|腾)"),
+    "倍": re.compile(r"^倍(?:数|率|增)"),
+    "轮": re.compile(r"^轮(?:廓|换|询|流|番|胎)"),
+    "种": re.compile(r"^种(?:类|群|植|子)"),
+    "套": re.compile(r"^套(?:路|餐|利)"),
+    "台": re.compile(r"^台(?:阶|风|词|面)"),
+}
 _UNIT_CLASS_MAP: dict[str, str] = {
     "件": "item",
     "个": "item",
@@ -1296,6 +1355,58 @@ _CN_COUNTED_RE = re.compile(
     r"([零〇一二两三四五六七八九十百千万亿]+)"
     rf"(?=({_CN_UNIT_PAT}))"
 )
+
+
+def _is_genuine_cn_count_match(
+    text: str,
+    m: re.Match[str],
+    *,
+    is_claim: bool = False,
+) -> bool:
+    """Return False when a `_CN_COUNTED_RE` match is an idiom, referential `一`, or non-classifier compound."""
+    tail_slice = text[m.start() :]
+    if _IDIOMATIC_ONE_PREFIX_RE.match(tail_slice):
+        return False
+    raw_cn = m.group(1)
+    unit_str = m.group(2)
+    if (
+        raw_cn == "一"
+        and unit_str == "步"
+        and m.start() > 0
+        and text[m.start() - 1] in {"进", "退", "更"}
+    ):
+        return False
+    non_cls_pat = _NON_CLASSIFIER_UNIT_COMPOUND_MAP.get(unit_str)
+    if non_cls_pat is not None and non_cls_pat.match(tail_slice[len(raw_cn) :]):
+        return False
+    if is_claim:
+        if (
+            raw_cn == "一"
+            and m.start() > 0
+            and text[m.start() - 1] in _REFERENTIAL_ONE_PREFIX_CHARS
+        ):
+            return False
+        if raw_cn == "一" and unit_str == "个":
+            prefix = text[max(0, m.start() - 4) : m.start()]
+            if not re.search(r"(?:人数|数量|共有|总计|共|为|达|仅|剩)", prefix):
+                return False
+    return True
+
+
+def _sub_genuine_cn_counts(
+    text: str,
+    repl: str | Callable[[re.Match[str]], str],
+    *,
+    is_claim: bool = False,
+) -> str:
+    """Replace only genuine counted Chinese numerals matched by `_CN_COUNTED_RE`."""
+
+    def _cb(m: re.Match[str]) -> str:
+        if not _is_genuine_cn_count_match(text, m, is_claim=is_claim):
+            return m.group(0)
+        return repl(m) if callable(repl) else repl
+
+    return _CN_COUNTED_RE.sub(_cb, text)
 _PCT_RE = re.compile(
     r"(?<![A-Za-z0-9.])([-+−]|负)?\s*(?:百分之([零〇一二两三四五六七八九十百千点.\d]+)|(\d+(?:,\d{3})*(?:\.\d+)?)\s*%)"
 )
@@ -1708,22 +1819,10 @@ def _extract_typed_facts_cached(
 
     # 9. Chinese counted numerals
     for m in _CN_COUNTED_RE.finditer(masked):
-        tail_slice = masked[m.start() :]
-        if _IDIOMATIC_ONE_PREFIX_RE.match(tail_slice):
+        if not _is_genuine_cn_count_match(masked, m, is_claim=is_claim):
             continue
         raw_cn = m.group(1)
         unit_str = m.group(2)
-        if (
-            raw_cn == "一"
-            and unit_str == "步"
-            and m.start() > 0
-            and masked[m.start() - 1] in {"进", "退", "更"}
-        ):
-            continue
-        if is_claim and raw_cn == "一" and unit_str == "个":
-            prefix = masked[max(0, m.start() - 4) : m.start()]
-            if not re.search(r"(?:人数|数量|共有|总计|共|为|达|仅|剩)", prefix):
-                continue
         val = _chinese_numeral_to_decimal(raw_cn)
         unit_cls = _UNIT_CLASS_MAP.get(unit_str, "")
         if val is not None and unit_cls:
@@ -2217,6 +2316,10 @@ def _split_unpunctuated_multi_fact_spans(
     raw_spans: list[tuple[int, int]] = []
     for pat in _UNPUNCTUATED_MULTI_FACT_PATTERNS:
         for m in pat.finditer(raw):
+            if pat is _CN_COUNTED_RE and not _is_genuine_cn_count_match(
+                raw, m, is_claim=True
+            ):
+                continue
             s_idx, e_idx = m.start(), m.end()
             while e_idx < len(raw) and raw[e_idx] in {"）", ")"}:
                 e_idx += 1
@@ -2271,6 +2374,137 @@ _SHARED_TRAILING_UNIT_RE = re.compile(
     re.IGNORECASE,
 )
 _BARE_NUMBER_ONLY_RE = re.compile(r"^(?:[-+−]|负)?\s*\d+(?:,\d{3})*(?:\.\d+)?$")
+_PERIOD_TRANSITION_SPLIT_RE = re.compile(
+    r"(?:(?<=\])|(?<=\S))\s*(?=(?:而|但|但是|不过|然而|且|并且|同时|另外|此外)?\s*(?:上午|午间|中午|下午|晚上|夜间|清晨|早间))"
+)
+
+
+def _text_answers_period_metric(
+    body: str,
+    period_words: tuple[str, ...],
+    asked_metric_terms: tuple[str, ...],
+) -> bool:
+    """Return True if any sentence answers the asked metric within the active period span."""
+    target_tods = {
+        v
+        for k, v in _extract_qualifier_facets(" ".join(period_words))
+        if k == "time_of_day"
+    }
+    for raw_sent in re.split(r"[。！？!?；;\n]+", body):
+        sent = raw_sent.strip()
+        if not sent:
+            continue
+        sent_facets = _extract_qualifier_facets(sent)
+        sent_tods = {v for k, v in sent_facets if k == "time_of_day"}
+        if not any(pw in sent for pw in period_words) and not (
+            target_tods and (sent_tods & target_tods)
+        ):
+            continue
+        if _PARALLEL_MAPPING_RE.search(sent) is not None:
+            clean_sent = _E_REF_TOKEN_RE.sub(
+                " ", _E_REF_BRACKET_GROUP_RE.sub(" ", sent)
+            ).strip()
+            m_par = _PARALLEL_MAPPING_RE.search(clean_sent)
+            lhs = clean_sent[: m_par.start()] if m_par is not None else ""
+            lhs_tods = {
+                v for k, v in _extract_qualifier_facets(lhs) if k == "time_of_day"
+            }
+            lhs_has_target = any(pw in lhs for pw in period_words) or bool(
+                target_tods and (lhs_tods & target_tods)
+            )
+            qty_facts = [
+                f
+                for f in _extract_typed_facts(sent, is_claim=True)
+                if f.kind in {"measure", "pct", "cur"}
+            ]
+            if (
+                lhs_has_target
+                and len(qty_facts) >= max(2, len(sent_tods))
+                and (not asked_metric_terms or any(mt in sent for mt in asked_metric_terms))
+            ):
+                return True
+
+        subclauses: list[str] = []
+        for comma_seg, _ in _split_top_level_comma_clauses(sent):
+            for colon_piece in re.split(r"：|(?<!\d):(?!\d)", comma_seg):
+                piece = colon_piece.strip()
+                if not piece:
+                    continue
+                piece_tods = {
+                    v for k, v in _extract_qualifier_facets(piece) if k == "time_of_day"
+                }
+                if len(piece_tods) >= 2:
+                    split_start = 0
+                    for m_tr in _PERIOD_TRANSITION_SPLIT_RE.finditer(piece):
+                        pos = m_tr.start()
+                        if pos <= split_start:
+                            continue
+                        left = piece[split_start:pos].strip()
+                        right = piece[pos:].strip()
+                        left_tods = {
+                            v
+                            for k, v in _extract_qualifier_facets(left)
+                            if k == "time_of_day"
+                        }
+                        left_has_qty = any(
+                            f.kind in {"measure", "pct", "cur"}
+                            for f in _extract_typed_facts(left, is_claim=True)
+                        )
+                        right_head_tods = {
+                            v
+                            for k, v in _extract_qualifier_facets(right[:12])
+                            if k == "time_of_day"
+                        }
+                        if left_tods and left_has_qty and (right_head_tods - left_tods):
+                            subclauses.append(left)
+                            split_start = pos
+                    tail_piece = piece[split_start:].strip()
+                    if tail_piece:
+                        subclauses.append(tail_piece)
+                else:
+                    subclauses.append(piece)
+
+        active_periods: set[str] = set()
+        header_has_metric = False
+        span_metric_intro = False
+        for sub in subclauses:
+            if not sub:
+                continue
+            sub_facets = _extract_qualifier_facets(sub)
+            sub_periods = {v for k, v in sub_facets if k == "time_of_day"}
+            if not sub_periods and any(pw in sub for pw in period_words):
+                sub_periods = {"_target"}
+            sub_has_qty = any(
+                f.kind in {"measure", "pct", "cur"}
+                for f in _extract_typed_facts(sub, is_claim=True)
+            )
+            sub_has_metric = (not asked_metric_terms) or any(
+                mt in sub for mt in asked_metric_terms
+            )
+            if sub_periods:
+                if sub_periods != active_periods:
+                    active_periods = set(sub_periods)
+                    span_metric_intro = False
+            elif not active_periods:
+                if asked_metric_terms and sub_has_metric and not sub_has_qty:
+                    header_has_metric = True
+                continue
+            if asked_metric_terms and sub_has_metric and not sub_has_qty:
+                span_metric_intro = True
+            sub_shades = {v for k, v in sub_facets if k == "location_shade"}
+            is_single_point_reading = len(sub_shades) == 1
+            effective_metric = (
+                (not asked_metric_terms)
+                or sub_has_metric
+                or ((span_metric_intro or header_has_metric) and not is_single_point_reading)
+            )
+            target_active = bool(
+                (target_tods and (active_periods & target_tods))
+                or ("_target" in active_periods)
+            )
+            if target_active and sub_has_qty and effective_metric:
+                return True
+    return False
 
 
 def _decompose_parallel_respectively_clause(
@@ -2464,7 +2698,7 @@ def _extract_subject_metric_anchors_cached(text: str) -> frozenset[str]:
     norm = _ARABIC_WITH_MEASURE_RE.sub(" ", norm)
     norm = _ARABIC_WITH_UNIT_RE.sub(" ", norm)
     norm = _ARABIC_BARE_RE.sub(" ", norm)
-    norm = _CN_COUNTED_RE.sub(" ", norm)
+    norm = _sub_genuine_cn_counts(norm, " ", is_claim=True)
     norm = _GLUE_WORDS_ZH_RE.sub(" ", norm)
     anchors: set[str] = set()
     for word in re.findall(r"[a-z]{3,}", norm):
@@ -2584,9 +2818,12 @@ def _normalize_for_exact_match(text: str, *, strip_leadin: bool = False) -> str:
     norm = _E_REF_TOKEN_RE.sub(" ", norm)
     if strip_leadin:
         norm = _EXACT_LEADIN_ZH_RE.sub("", norm.strip())
-    norm = _CN_COUNTED_RE.sub(
-        lambda m: _fmt_decimal(v) if (v := _chinese_numeral_to_decimal(m.group(1))) is not None else m.group(0),
+    norm = _sub_genuine_cn_counts(
         norm,
+        lambda m: _fmt_decimal(v)
+        if (v := _chinese_numeral_to_decimal(m.group(1))) is not None
+        else m.group(0),
+        is_claim=True,
     ).lower()
     for src, dst in _EXACT_CANON_PAIRS:
         norm = norm.replace(src, dst)
@@ -2750,7 +2987,7 @@ _EXTRAPOLATION_VERB_SPLIT_RE = re.compile(
     re.IGNORECASE,
 )
 _RESIDUAL_ZH_NEUTRAL_RE = re.compile(
-    r"(?:但是|不过|然而|而且|并且|以及|或者|还是|因为|所以|因此|虽然|如果|即使|只能|只能说|仅能|不能|无法|没有|并未|尚未|已经|目前|现在|当前|同时|另外|此外|其中|包括|关于|对于|根据|基于|按照|分别|两者|两处|两地|之间|相差|差异|差值|指出|提到|认为|表示|以上|以下|左右|大约|超过|多于|少于|容易|往往|通常|一般|比较|较为|足够|很|非常|仍然|依然|一直|继续|同一|对比|相比|扩大|缩小|变化|增幅|降幅|依据|源自|源于|来自|复测|数据|结果|测定|测温|对应|为|是|有|在|于|到|达|约|共|计|与|和|及|的|了|着|过|并|也|还|更|又|能|可|会|被|将|把|该|此|其|这|那|各|均|仅|只)"
+    r"(?:但是|不过|然而|而且|并且|以及|或者|还是|因为|所以|因此|虽然|如果|即使|只能|只能说|仅能|不能|无法|没有|并未|尚未|已经|目前|现在|当前|同时|另外|此外|其中|包括|关于|对于|根据|基于|按照|分别|两者|两处|两地|之间|相差|差异|差值|指出|提到|认为|表示|以上|以下|左右|大约|超过|多于|少于|容易|往往|通常|一般|比较|较为|足够|很|非常|仍然|依然|一直|继续|同一|对比|相比|扩大|缩小|变化|增幅|降幅|依据|源自|源于|来自|复测|数据|结果|读数|测定|测得|测温|对应|为|是|有|在|于|到|达|约|共|计|与|和|及|的|了|着|过|并|也|还|更|又|能|可|会|被|将|把|该|此|其|这|那|各|均|仅|只)"
 )
 _CONCEPT_COVERAGE_TERMS: dict[str, tuple[str, ...]] = {
     "c:revenue": ("营收", "收入"),
@@ -2787,6 +3024,12 @@ _RESIDUAL_SOURCE_LEADIN_RE = re.compile(
     r"^(?:(?:上午|午间|中午|本次|此次|现场|复测|该|本|此|当前|现有|上述)?(?:本地)?"
     r"(?:文稿|文档|原文|材料|资料|笔记|备忘|复测|视频|字幕|记录|内容|证据|数据|观测))"
     r"(?:明确|直接)?(?:确认|指出|提到|说明|显示|表明|记载|记录|强调|表示)[：:，,\s]*"
+)
+_GENERIC_SOURCE_CORPUS_STUB_RE = re.compile(
+    r"^(?:目前|当前|现有|上述|已有|已知|相关|这些|该|此|本|所提供(?:的)?)?"
+    r"(?:本地)?(?:观测|测温|研究)?"
+    r"(?:资料库?|材料|数据|信息|证据|记录|内容|文本|文档|文稿|笔记|备忘|片段|原文|结果|情况)"
+    r"(?:来看|而言|显示|表明|可见|所述|所载|中|内|里)?$"
 )
 
 
@@ -2856,9 +3099,9 @@ def _has_unsupported_residual_predicate(
         _ARABIC_WITH_MEASURE_RE,
         _ARABIC_WITH_UNIT_RE,
         _ARABIC_BARE_RE,
-        _CN_COUNTED_RE,
     ):
         masked = pat.sub(" | ", masked)
+    masked = _sub_genuine_cn_counts(masked, " | ", is_claim=True)
 
     raw_segments: list[str] = []
     for chunk in re.split(r"[|，,；;。！？!?\n]+", masked):
@@ -2909,7 +3152,11 @@ def _has_unsupported_residual_predicate(
         cleaned_seg = _strip_leading_attribution_leadin(seg, strip_connector=True)
         if not cleaned_seg:
             continue
-        if _LEADING_FRAMING_CLAUSE_RE.search(cleaned_seg) or _CITATION_FRAMING_LEADIN_RE.search(cleaned_seg):
+        if (
+            _LEADING_FRAMING_CLAUSE_RE.search(cleaned_seg)
+            or _CITATION_FRAMING_LEADIN_RE.search(cleaned_seg)
+            or _GENERIC_SOURCE_CORPUS_STUB_RE.fullmatch(cleaned_seg)
+        ):
             continue
         has_extrapolation = bool(_CAUSAL_EXTRAPOLATION_CLAIM_RE.search(cleaned_seg))
         seg_neg = _has_explicit_negation(cleaned_seg)
@@ -3188,7 +3435,11 @@ def _is_non_fact_subclause_supported(
     cleaned = _strip_leading_attribution_leadin(raw_no_refs, strip_connector=True)
     if not cleaned:
         return True
-    if _LEADING_FRAMING_CLAUSE_RE.search(cleaned) or _CITATION_FRAMING_LEADIN_RE.search(cleaned):
+    if (
+        _LEADING_FRAMING_CLAUSE_RE.search(cleaned)
+        or _CITATION_FRAMING_LEADIN_RE.search(cleaned)
+        or _GENERIC_SOURCE_CORPUS_STUB_RE.fullmatch(cleaned)
+    ):
         return True
     if len(re.findall(r"[\u4e00-\u9fffA-Za-z]", cleaned)) < 4:
         return True
@@ -11921,37 +12172,17 @@ class WorkspaceIntelligenceHub:
                     answer_zh = f"{answer_zh}{sep}{body_tk}{end_mark}".strip()
 
                 def _answer_has_period_quantity(body: str, period_words: tuple[str, ...]) -> bool:
-                    for sent in re.split(r"[。！？!?；;\n]+", body):
-                        if (
-                            any(pw in sent for pw in period_words)
-                            and any(
-                                f.kind in {"measure", "pct", "cur"}
-                                for f in _extract_typed_facts(sent, is_claim=True)
-                            )
-                            and (
-                                not asked_metric_terms
-                                or any(mt in sent for mt in asked_metric_terms)
-                            )
-                        ):
-                            return True
-                    return False
+                    return _text_answers_period_metric(
+                        body, period_words, asked_metric_terms
+                    )
 
                 def _pick_period_takeaway(period_words: tuple[str, ...]) -> str | None:
                     for tk_item in takeaways:
-                        if (
-                            any(pw in tk_item for pw in period_words)
-                            and any(
-                                f"E{num}" in valid_labels
-                                for num in _extract_e_ref_nums(tk_item)
-                            )
-                            and any(
-                                f.kind in {"measure", "pct", "cur"}
-                                for f in _extract_typed_facts(tk_item, is_claim=True)
-                            )
-                            and (
-                                not asked_metric_terms
-                                or any(mt in tk_item for mt in asked_metric_terms)
-                            )
+                        if any(
+                            f"E{num}" in valid_labels
+                            for num in _extract_e_ref_nums(tk_item)
+                        ) and _text_answers_period_metric(
+                            tk_item, period_words, asked_metric_terms
                         ):
                             return tk_item
                     return None

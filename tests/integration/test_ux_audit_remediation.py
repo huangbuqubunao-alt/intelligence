@@ -2089,6 +2089,61 @@ def test_r3_p1_01_and_p1_02_grounding_precision_and_recall(
             ans = f"上午日照铺装处记录 32°C [{e_morning}]。午间温差为 9°C [{e_noon}]。单日两个配对不足以论证因果效应 [{e_causal}]。"
             takeaways_out = [f"上午温差为 8°C [{e_morning}]。"]
             cites = [{"ref": e_morning, "note_zh": "上午 8°C"}, {"ref": e_noon, "note_zh": "午间 9°C"}, {"ref": e_causal, "note_zh": "因果限制"}]
+        elif mode == "r12_noon_same_position_verbatim":
+            ans = (
+                f"上午十点 A 组在树荫与日照铺装处的表面温度读数相差 8°C [{e_morning}]。"
+                f"午间十二点 B 组在同一位置测得的表面温度读数相差 9°C [{e_noon}]。"
+                f"这些单日配对数据仅能比较方向，不足以直接论证因果效应 [{e_causal}]。"
+            )
+            cites = [{"ref": e_morning, "note_zh": "上午 8°C"}, {"ref": e_noon, "note_zh": "午间 9°C"}, {"ref": e_causal, "note_zh": "因果限制"}]
+        elif mode == "r12_noon_same_position_short":
+            ans = (
+                f"上午十点 A 组在树荫与日照铺装处的表面温度读数相差 8°C [{e_morning}]。"
+                f"午间 B 组在同一位置测得的表面温度读数相差 9°C [{e_noon}]。"
+                f"单日两个配对不足以论证因果效应 [{e_causal}]。"
+            )
+            cites = [{"ref": e_morning, "note_zh": "上午 8°C"}, {"ref": e_noon, "note_zh": "午间 9°C"}, {"ref": e_causal, "note_zh": "因果限制"}]
+        elif mode == "r12_noon_same_position_comma_hotter":
+            ans = (
+                f"上午十点 A 组在树荫与日照铺装处的表面温度读数相差 8°C [{e_morning}]。"
+                f"午间十二点 B 组在同一位置测得的表面温差为 9°C，且日照处依然更热 [{e_noon}]。"
+                f"这些单日配对数据仅能比较方向与读数，不足以直接论证因果效应 [{e_causal}]。"
+            )
+            cites = [{"ref": e_morning, "note_zh": "上午 8°C"}, {"ref": e_noon, "note_zh": "午间 9°C"}, {"ref": e_causal, "note_zh": "因果限制"}]
+        elif mode == "r12_cn_compound_counts_verbatim":
+            ans = (
+                f"午间十二点 B 组在同一处测得表面温差为 9°C [{e_noon}]。"
+                f"上午十点 A 组测得两处温差为 8°C [{e_morning}]。"
+                f"仅在同一天进行了两个配对，不足以论证因果效应 [{e_causal}]。"
+            )
+            cites = [{"ref": e_noon, "note_zh": "午间 9°C"}, {"ref": e_morning, "note_zh": "上午 8°C"}, {"ref": e_causal, "note_zh": "因果限制"}]
+        elif mode == "r12_metric_comma_joined_noon":
+            ans = f"上午温差为 8°C [{e_morning}]，午间日照铺装处记录 35°C [{e_noon}]。单日两个配对不足以论证因果效应 [{e_causal}]。"
+            takeaways_out = [f"午间温差为 9°C [{e_noon}]。"]
+            cites = [{"ref": e_morning, "note_zh": "上午 8°C"}, {"ref": e_noon, "note_zh": "午间 9°C"}, {"ref": e_causal, "note_zh": "因果限制"}]
+        elif mode == "r12_metric_comma_joined_reversed":
+            ans = f"午间日照铺装处记录 35°C [{e_noon}]，上午温差为 8°C [{e_morning}]。单日两个配对不足以论证因果效应 [{e_causal}]。"
+            takeaways_out = [f"午间温差为 9°C [{e_noon}]。"]
+            cites = [{"ref": e_morning, "note_zh": "上午 8°C"}, {"ref": e_noon, "note_zh": "午间 9°C"}, {"ref": e_causal, "note_zh": "因果限制"}]
+        elif mode == "r12_metric_conjunction_joined_noon":
+            ans = f"上午温差为 8°C [{e_morning}]，且午间日照铺装处记录 35°C [{e_noon}]。单日两个配对不足以论证因果效应 [{e_causal}]。"
+            takeaways_out = [f"午间温差为 9°C [{e_noon}]。"]
+            cites = [{"ref": e_morning, "note_zh": "上午 8°C"}, {"ref": e_noon, "note_zh": "午间 9°C"}, {"ref": e_causal, "note_zh": "因果限制"}]
+        elif mode == "r12_generic_corpus_leadin_ok":
+            ans = (
+                f"根据现有数据，上午十点铺装与遮阴区温差为 8°C [{e_morning}]。"
+                f"根据现有材料，午间十二点两处温差为 9°C [{e_noon}]。"
+                f"单日两个配对不足以论证因果效应 [{e_causal}]。"
+            )
+            cites = [{"ref": e_morning, "note_zh": "上午 8°C"}, {"ref": e_noon, "note_zh": "午间 9°C"}, {"ref": e_causal, "note_zh": "因果限制"}]
+        elif mode == "r12_metric_multi_comma_same_period_no_dup":
+            ans = (
+                f"上午十点 A 组在树荫处记录 24°C，日照铺装处记录 32°C，两处相差 8°C [{e_morning}]。"
+                f"中午十二点 B 组在树荫处记录 26°C，日照铺装处记录 35°C，两处相差 9°C [{e_noon}]。"
+                f"单日两个配对不足以论证因果效应 [{e_causal}]。"
+            )
+            takeaways_out = [f"午间温差为 9°C [{e_noon}]。"]
+            cites = [{"ref": e_morning, "note_zh": "上午 8°C"}, {"ref": e_noon, "note_zh": "午间 9°C"}, {"ref": e_causal, "note_zh": "因果限制"}]
         elif mode == "wrong_unit_meter":
             ans = f"上午温差为 8 米 [{e_morning}]。午间温差为 9°C [{e_noon}]。"
             cites = [
@@ -2266,6 +2321,15 @@ def test_r3_p1_01_and_p1_02_grounding_precision_and_recall(
         ("r11_according_to_colon_comma", ("8°C", "9°C", "因果")),
         ("r11_metric_abs_in_answer_noon", ("8°C", "9°C", "因果")),
         ("r11_metric_abs_in_answer_morning", ("8°C", "9°C", "因果")),
+        ("r12_noon_same_position_verbatim", ("同一位置", "8°C", "9°C", "因果")),
+        ("r12_noon_same_position_short", ("同一位置", "8°C", "9°C", "因果")),
+        ("r12_noon_same_position_comma_hotter", ("同一位置", "8°C", "9°C", "日照处依然更热")),
+        ("r12_cn_compound_counts_verbatim", ("同一处", "同一天", "8°C", "9°C", "因果")),
+        ("r12_metric_comma_joined_noon", ("8°C", "午间温差为 9°C", "因果")),
+        ("r12_metric_comma_joined_reversed", ("8°C", "午间温差为 9°C", "因果")),
+        ("r12_metric_conjunction_joined_noon", ("8°C", "午间温差为 9°C", "因果")),
+        ("r12_generic_corpus_leadin_ok", ("根据现有数据", "8°C", "9°C", "因果")),
+        ("r12_metric_multi_comma_same_period_no_dup", ("8°C", "9°C", "因果")),
     ):
         current_case["mode"] = mode
         res_mode = hub.ask_research_question({"question": question})
@@ -2282,6 +2346,55 @@ def test_r3_p1_01_and_p1_02_grounding_precision_and_recall(
         elif mode == "r11_metric_abs_in_answer_morning":
             assert "上午温差为 8°C" in sess_mode["answer_zh"]
             assert "上午温差为 8°C" in sess_mode["obsidian_markdown"]
+        elif mode in {
+            "r12_noon_same_position_verbatim",
+            "r12_noon_same_position_short",
+            "r12_noon_same_position_comma_hotter",
+            "r12_cn_compound_counts_verbatim",
+            "r12_generic_corpus_leadin_ok",
+        }:
+            assert "9°C" in sess_mode["obsidian_markdown"]
+            assert "CITATION_FACT_CONFLICT" not in sess_mode["scope"].get("pruned_reasons", [])
+        elif mode in {"r12_metric_comma_joined_noon", "r12_metric_comma_joined_reversed", "r12_metric_conjunction_joined_noon"}:
+            assert "午间温差为 9°C" in sess_mode["obsidian_markdown"]
+        elif mode == "r12_metric_multi_comma_same_period_no_dup":
+            assert "午间温差为 9°C" not in sess_mode["answer_zh"]
+
+    from youtube_intel.workspace_intelligence_hub import (
+        _extract_typed_facts,
+        _text_answers_period_metric,
+    )
+
+    unpunctuated_conj = "上午温差为 8°C [E1] 且午间日照铺装处记录 35°C [E6]。"
+    metric_terms = ("温差", "相差", "差值", "温度差")
+    assert _text_answers_period_metric(unpunctuated_conj, ("午间", "中午"), metric_terms) is False
+    assert _text_answers_period_metric(unpunctuated_conj, ("上午",), metric_terms) is True
+
+    for non_count_phrase in (
+        "同一位置",
+        "一部分",
+        "统一口径",
+        "一位小数",
+        "同一周期",
+        "同一项目",
+        "下一步",
+    ):
+        assert [
+            f for f in _extract_typed_facts(non_count_phrase, is_claim=True) if f.kind == "count"
+        ] == [], f"Unexpected count extracted from {non_count_phrase}"
+    assert [(f.kind, f.unit, f.value) for f in _extract_typed_facts("一位专家", is_claim=True)] == [
+        ("count", "person", "1")
+    ]
+    assert [(f.kind, f.unit, f.value) for f in _extract_typed_facts("三份报告", is_claim=True)] == [
+        ("count", "item", "3")
+    ]
+    assert [(f.kind, f.unit, f.value) for f in _extract_typed_facts("仅测了一处", is_claim=True)] == [
+        ("count", "item", "1")
+    ]
+    assert [(f.kind, f.unit, f.value) for f in _extract_typed_facts("两处相差 9°C", is_claim=True)] == [
+        ("measure", "temp_c", "9"),
+        ("count", "item", "2"),
+    ]
 
     current_case["mode"] = "r10_noon_abs_only_takeaway"
     abs_only_sess = hub.ask_research_question({"question": question})["session"]
