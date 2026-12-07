@@ -1089,34 +1089,103 @@ _CN_NUM_UNITS: dict[str, int] = {
     "亿": 100000000,
 }
 _IDIOMATIC_ONE_PREFIX_RE = re.compile(
-    r"^(?:一直|一般|一起|一定|一些|一面|一方面|一系列|一切|一向|一共|一旦|万一|一下|一下子|一刻|一口气|一贯|一再|一律|一并|一致|一部分|一人(?:公司|企业|团队|创业)|一家(?:人|之言)|一步(?:到位|步)|一点(?:点|儿)|一种(?:方式|方法|模式|机制))"
+    r"^(?:一直|一般|一起|一定|一些|一面|一方面|一系列|一切|一向|一共|一旦|万一|一下|一下子|一刻|一口(?:气|价|咬定|答应|回绝|否定|拒绝)|一贯|一再|一律|一并|一致|一部分|一人(?:公司|企业|团队|创业)|一家(?:人|之言)|一步(?:到位|步)|一点(?:点|儿)|一种(?:方式|方法|模式|机制))"
 )
-_TONG_COMPOUND_LEFT_CHARS: frozenset[str] = frozenset(
+# Safe Chinese characters that may immediately precede `同一` ("the same") without ever
+# forming a two-character `<X>同` compound (合同/陪同/偕同/随同/会同/伙同/协同/连同/共同/...)
+# or acting as a subject/adverb before the preposition `同` ("with", e.g. 负责人同一位专家交流).
+_TONGYI_SAFE_LEFT_CHARS: frozenset[str] = frozenset(
     {
-        "合",
-        "陪",
-        "协",
-        "连",
-        "共",
-        "不",
-        "相",
-        "如",
-        "等",
-        "雷",
-        "趋",
-        "认",
-        "赞",
-        "随",
-        "会",
-        "异",
-        "视",
-        "混",
-        "大",
-        "小",
-        "求",
-        "存",
-        "胡",
+        "在", "于", "的", "地", "得", "了", "着", "过",
+        "是", "为", "非", "属", "系", "即", "乃",
+        "用", "按", "照", "依", "以", "从", "自", "由",
+        "对", "向", "往", "到", "至", "经", "据", "凭",
+        "沿", "就", "因", "朝", "把", "被", "和", "与", "及",
+        "行", "取", "选", "测", "录", "查", "核", "审",
+        "享", "持", "含", "盖", "循", "绕", "归", "占", "跨",
     }
+)
+# Safe Chinese characters that may immediately precede `单一` ("single/sole") without
+# forming a two-character `<X>单` compound (订单/账单/表单/工单/清单/名单/下单/接单/派单/...).
+_DANYI_SAFE_LEFT_CHARS: frozenset[str] = frozenset(
+    {
+        "在", "于", "的", "地", "得", "了", "着", "过",
+        "是", "为", "非", "属", "系", "即", "乃",
+        "用", "按", "照", "依", "以", "从", "自", "由",
+        "对", "向", "到", "至", "经", "据", "凭", "靠",
+        "就", "因", "把", "将", "被", "和", "与", "及", "或",
+        "仅", "只", "均", "都", "仍", "呈", "行", "取", "选",
+        "限", "保", "维", "持", "成", "有", "无", "含", "走",
+    }
+)
+# Non-classifier words following `统一` / `同一` / `单一` whose leading character happens to be
+# in `_CN_UNIT_PAT` (e.g. 统一口径 -> 一口, 统一部署 -> 一部, 统一处理 -> 一处, 同一位置 -> 一位).
+# Note: `一位位置工程师` has `unit_tail == "位位置工程师"` (starts with `"位位"`, NOT `"位置"`).
+_UNIFY_OR_SAME_NON_COUNT_PREFIXES: tuple[str, ...] = (
+    "口径",
+    "部署",
+    "处理",
+    "处置",
+    "位置",
+    "单位",
+    "部门",
+    "部件",
+    "部分",
+    "部位",
+    "周期",
+    "条件",
+    "成本",
+    "名称",
+    "名单",
+    "回复",
+    "回答",
+    "支持",
+    "人员",
+    "人数",
+    "所有",
+)
+_TONG_UNIFY_LEFT_NOUN_PREFIXES: dict[str, frozenset[str]] = {
+    # `系统`/`传统`/`总统` before a genuine count `一<unit>` (e.g. 系统一套, 传统一项, 总统一年),
+    # EXCEPT when preceded by characters forming a different 2-char word + `统一`
+    # (e.g. 体系统一口径, 宣传统一口径, 汇总统一口径, 老总统一部署).
+    "系": frozenset({"体", "联", "关", "谱", "世", "派", "院"}),
+    "传": frozenset({"宣", "上", "下", "回", "透", "流", "遗", "外", "网", "误"}),
+    "总": frozenset({"汇", "加", "归", "老", "副"}),
+}
+_ZHU_COMPOUND_LEFT_CHARS: frozenset[str] = frozenset({"追", "驱", "放", "角", "竞"})
+_WEEKDAY_DIGITS: frozenset[str] = frozenset({"一", "二", "三", "四", "五", "六"})
+_CN_NUM_OR_DIGIT_CHARS: frozenset[str] = frozenset(
+    "零〇一二两三四五六七八九十百千万亿0123456789"
+)
+# Unambiguous verbs / non-countable words immediately following a weekday (`周一..周六`,
+# `星期一..星期六`, `礼拜一..礼拜六`) whose leading character is in `_CN_UNIT_PAT`,
+# e.g. `每周一部署监测软件` (`一部`) or `每周一处理采购申请` (`一处`).
+# Deliberately excludes words that could collide with genuine counted nouns (`本地`, `日照`, `位置`, `项目`, `位数`, `份额`, `次日`).
+_WEEKDAY_FOLLOW_NON_COUNT_PREFIXES: tuple[str, ...] = (
+    "部署", "部门", "部件", "部分", "部位",
+    "处理", "处置", "处分", "处罚", "处于",
+    "口径", "口头", "口述",
+    "单位", "单独", "单方",
+    "回复", "回答", "汇报", "回顾", "回访", "回收", "回滚", "回测", "回归", "回传",
+    "支持", "支付", "支出", "支援",
+    "人员", "人数", "人均", "人工", "人力", "人事",
+    "名单", "名称", "名额", "名录",
+    "成本", "成果", "成员", "成立", "成交", "成为",
+    "折算", "折扣", "折旧",
+    "周期", "周报", "周会", "周边",
+    "月度", "月报", "月底", "月初", "月中", "月份",
+    "年度", "年报", "年底", "年初", "年中", "年份", "年终",
+    "日常", "日程", "日志", "日期", "日均",
+    "天气",
+    "间隔", "间接",
+    "轮班", "轮值", "轮询", "轮换", "轮岗",
+    "步骤",
+    "笔试", "笔记", "笔录",
+    "所有", "所在", "所属", "所谓",
+    "座谈", "座位",
+    "只能", "只要", "只有", "只是", "只需", "只做", "只看", "只测", "只收", "只发", "只保留", "只处理", "只部署",
+    "条件",
+    "台账", "套用", "张贴", "页面", "页码", "秒杀", "秒级",
 )
 _UNIT_CLASS_MAP: dict[str, str] = {
     "件": "item",
@@ -1331,14 +1400,30 @@ def _is_genuine_cn_count_match(
     *,
     is_claim: bool = False,
 ) -> bool:
-    """Return False only for idiomatic/referential `一`; never suppress Chinese counts >= 2."""
+    """Return False for non-count weekday/word-boundary/idiomatic Chinese numerals; preserve real counts."""
     raw_cn = m.group(1)
+    unit_str = m.group(2)
+    # Note: `_CN_COUNTED_RE` uses a lookahead for the unit, so `m.end()` points to the start of `unit_str`.
+    unit_tail = text[m.end() :]
+    if raw_cn in _WEEKDAY_DIGITS and m.start() > 0:
+        is_weekday_prefix = False
+        if text[m.start() - 1] == "周" and (
+            m.start() < 2 or text[m.start() - 2] not in _CN_NUM_OR_DIGIT_CHARS
+        ):
+            is_weekday_prefix = True
+        elif (
+            m.start() >= 2
+            and text[m.start() - 2 : m.start()] in {"星期", "礼拜"}
+            and (m.start() < 3 or text[m.start() - 3] not in _CN_NUM_OR_DIGIT_CHARS)
+        ):
+            is_weekday_prefix = True
+        if is_weekday_prefix and unit_tail.startswith(_WEEKDAY_FOLLOW_NON_COUNT_PREFIXES):
+            return False
     if raw_cn != "一":
         return True
     tail_slice = text[m.start() :]
     if _IDIOMATIC_ONE_PREFIX_RE.match(tail_slice):
         return False
-    unit_str = m.group(2)
     if (
         unit_str == "步"
         and m.start() > 0
@@ -1352,11 +1437,31 @@ def _is_genuine_cn_count_match(
             and prev_ch in {"同", "这", "那", "该", "此", "任", "某", "唯", "单", "另"}
         ):
             return False
-        if prev_ch in {"唯", "另"}:
+        if prev_ch in {"唯", "另", "之"}:
             return False
+        prev2 = text[m.start() - 2] if m.start() >= 2 else ""
+        prev2_non_cjk = not prev2 or not ("\u4e00" <= prev2 <= "\u9fff")
+        if prev_ch == "统":
+            if prev2 not in _TONG_UNIFY_LEFT_NOUN_PREFIXES:
+                return False
+            if unit_tail.startswith(_UNIFY_OR_SAME_NON_COUNT_PREFIXES):
+                return False
+            prev3 = text[m.start() - 3] if m.start() >= 3 else ""
+            if prev3 and prev3 in _TONG_UNIFY_LEFT_NOUN_PREFIXES[prev2]:
+                return False
         if prev_ch == "同" and (
-            m.start() < 2 or text[m.start() - 2] not in _TONG_COMPOUND_LEFT_CHARS
+            prev2_non_cjk
+            or prev2 in _TONGYI_SAFE_LEFT_CHARS
+            or unit_tail.startswith(_UNIFY_OR_SAME_NON_COUNT_PREFIXES)
         ):
+            return False
+        if prev_ch == "单" and (
+            prev2_non_cjk
+            or prev2 in _DANYI_SAFE_LEFT_CHARS
+            or unit_tail.startswith(_UNIFY_OR_SAME_NON_COUNT_PREFIXES)
+        ):
+            return False
+        if prev_ch == "逐" and (not prev2 or prev2 not in _ZHU_COMPOUND_LEFT_CHARS):
             return False
     if is_claim and unit_str == "个":
         prefix = text[max(0, m.start() - 4) : m.start()]
@@ -4567,8 +4672,36 @@ def _prune_ungrounded_ref_clauses(
                                     all_prefixes_ok = False
                                     break
                             else:
-                                all_prefixes_ok = False
-                                break
+                                sub_norm = _normalize_for_exact_match(
+                                    sub, strip_leadin=False
+                                )
+                                sub_has_neg = bool(
+                                    _NEG_ZH_RE.search(sub) or _NEG_EN_RE.search(sub)
+                                )
+                                short_verbatim_ok = False
+                                if (
+                                    len(sub_norm) >= 2
+                                    and not _CAUSAL_EXTRAPOLATION_CLAIM_RE.search(sub)
+                                ):
+                                    for exc in whole_ref_texts:
+                                        exc_norm = _normalize_for_exact_match(
+                                            exc, strip_leadin=False
+                                        )
+                                        pos = exc_norm.find(sub_norm)
+                                        while pos != -1:
+                                            pre_ctx = exc_norm[max(0, pos - 2) : pos]
+                                            if sub_has_neg or not (
+                                                _NEG_ZH_RE.search(pre_ctx)
+                                                or _NEG_EN_RE.search(pre_ctx)
+                                            ):
+                                                short_verbatim_ok = True
+                                                break
+                                            pos = exc_norm.find(sub_norm, pos + 1)
+                                        if short_verbatim_ok:
+                                            break
+                                if not short_verbatim_ok:
+                                    all_prefixes_ok = False
+                                    break
                     elif is_single_leading_ref:
                         for sub, _ in top_subs[lead_idx + 1 :]:
                             if _extract_e_ref_nums(sub) or _extract_typed_facts(sub, is_claim=True):

@@ -2388,6 +2388,20 @@ def test_r3_p1_01_and_p1_02_grounding_precision_and_recall(
         "一部分",
         "另一处",
         "这一位置",
+        "采用统一口径核算收入",
+        "中心统一部署",
+        "中心统一处理",
+        "中心统一部署全部设备",
+        "每周一部署监测软件",
+        "每周一处理采购申请",
+        "每周三处理采购申请",
+        "星期一部署监测软件",
+        "采用单一口径核算收入",
+        "中心逐一处理采购申请",
+        "三分之一人口",
+        "同一口径",
+        "体系统一口径",
+        "汇总统一口径",
     ):
         for is_claim_flag in (True, False):
             assert [
@@ -2419,6 +2433,20 @@ def test_r3_p1_01_and_p1_02_grounding_precision_and_recall(
         ("一位位置工程师", [("count", "person", "1")]),
         ("仅测了一处", [("count", "item", "1")]),
         ("两处相差 9°C", [("measure", "temp_c", "9"), ("count", "item", "2")]),
+        ("三位专家采用统一口径核算收入", [("count", "person", "3")]),
+        ("三位专家统一口径核算全部收入", [("count", "person", "3")]),
+        ("三位专家都统一口径核算收入", [("count", "person", "3")]),
+        ("负责人偕同一位专家出席会议", [("count", "person", "1")]),
+        ("负责人随同一位专家出席会议", [("count", "person", "1")]),
+        ("调查员会同一位审计员核对资料", [("count", "person", "1")]),
+        ("调查员伙同一位同事伪造了记录", [("count", "person", "1")]),
+        ("调研员陪同一位位置工程师参加会议", [("count", "person", "1")]),
+        ("负责人同一位专家交流", [("count", "person", "1")]),
+        ("每周一次", [("count", "event", "1")]),
+        ("每周三天", [("count", "dur_d", "3")]),
+        ("系统一套设备", [("count", "item", "1")]),
+        ("传统一项工艺", [("count", "event", "1")]),
+        ("订单一份", [("count", "item", "1")]),
     ):
         for is_claim_flag in (True, False):
             actual = [
@@ -2585,6 +2613,67 @@ def test_r3_p1_01_and_p1_02_grounding_precision_and_recall(
         assert bad_sess["citations"] == []
         assert wrong_num not in bad_sess["answer_zh"]
         assert wrong_num not in bad_sess["obsidian_markdown"]
+
+    # Round 14: phantom-1 blockers (`统一口径`, `偕同/伙同`) refuse on mismatch while valid paraphrases retain verbatim
+    for r14_key, r14_src, r14_claim, r14_prompt, r14_expect_refuse in (
+        ("r14_phantom_stated", "三位专家采用统一口径核算收入", "一位专家采用统一口径核算收入", "几位专家采用了统一口径？", True),
+        ("r14_phantom_stated_short", "三位专家统一口径核算全部收入", "一位专家统一口径核算全部收入", "几位专家核算收入？", True),
+        ("r14_phantom_unstated", "专家采用统一口径核算收入", "一位专家采用统一口径核算收入", "有几位专家核算收入？", True),
+        ("r14_phantom_cnc", "数控工程师采用统一口径测量", "一位数控工程师采用统一口径测量", "有几位数控工程师测量？", True),
+        ("r14_escort_xietong", "负责人偕同三位专家出席会议", "负责人偕同一位专家出席会议", "负责人偕同几位专家出席会议？", True),
+        ("r14_escort_huotong", "调查员伙同三位同事伪造了记录", "调查员伙同一位同事伪造了记录", "调查员伙同几位同事伪造了记录？", True),
+        ("r14_para_accounting", "各部门采用相同口径核算月度收入", "各部门采用统一口径核算月度收入", "各部门如何核算月度收入？", False),
+        ("r14_para_unified_deploy", "中心统一进行部署", "中心统一部署", "中心如何部署？", False),
+        ("r14_para_unified_process", "中心统一进行处理", "中心统一处理", "中心如何处理？", False),
+        ("r14_para_centralized", "中心集中部署全部设备", "中心统一部署全部设备", "中心怎样部署全部设备？", False),
+        ("r14_para_monday_deploy", "每周一，部署监测软件", "每周一部署监测软件", "何时部署监测软件？", False),
+        ("r14_para_monday_process", "每周一，处理采购申请", "每周一处理采购申请", "何时处理采购申请？", False),
+        ("r14_para_monday_deploy_verbatim", "每周一，部署监测软件", "每周一，部署监测软件", "何时部署监测软件？", False),
+        ("r14_para_monday_process_verbatim", "每周一，处理采购申请", "每周一，处理采购申请", "何时处理采购申请？", False),
+    ):
+        r14_state = {"answer_text": f"{r14_claim} [SOURCE]。"}
+
+        def _r14_stub(
+            *, system_prompt: str, user_prompt: str, **_kw: object
+        ) -> tuple[dict[str, object], str, str]:
+            del system_prompt
+            m_lbl = re.search(r"\[(E\d+)\]", user_prompt)
+            ref_lbl = m_lbl.group(1) if m_lbl is not None else "E1"
+            ans_text = r14_state["answer_text"].replace("[SOURCE]", f"[{ref_lbl}]")
+            return (
+                {
+                    "answerable": True,
+                    "answer_zh": ans_text,
+                    "key_takeaways_zh": [],
+                    "action_items_zh": [],
+                    "citations": [{"ref": ref_lbl, "note_zh": ""}],
+                },
+                "ollama",
+                "qwen3.5:9b",
+            )
+
+        r14_dir = tmp_path / f"r14_{r14_key}"
+        r14_dir.mkdir(parents=True, exist_ok=True)
+        r14_env = _build_env(r14_dir, monkeypatch, completer=_StubCompleter(_r14_stub))
+        r14_hub = r14_env["hub"]
+        r14_hub._now = _advancing_now
+        r14_imp = LocalContentProvider(r14_env["repo"], r14_env["data_root"], now=lambda: NOW)
+        r14_bytes = f"{r14_src}。".encode("utf-8")
+        r14_imp.import_stream("研究实录.txt", io.BytesIO(r14_bytes), len(r14_bytes))
+
+        r14_sess = r14_hub.ask_research_question({"question": r14_prompt})["session"]
+        if r14_expect_refuse:
+            assert r14_sess["refused"] is True, f"{r14_key} should refuse: {r14_sess}"
+            assert r14_sess["fact_verification_state"] == "CITATION_FACT_CONFLICT"
+            assert r14_sess["citations"] == []
+            assert r14_claim not in r14_sess["answer_zh"]
+            assert r14_claim not in r14_sess["obsidian_markdown"]
+        else:
+            r14_md = re.search(r"^## 综合结论\n(.*?)(?=\n## |\Z)", r14_sess["obsidian_markdown"], re.M | re.S)
+            assert r14_sess["refused"] is False, f"{r14_key} should not refuse: {r14_sess}"
+            assert r14_sess["answer_zh"].startswith(f"{r14_claim} [")
+            assert len(r14_sess["citations"]) >= 1
+            assert r14_md is not None and r14_md.group(1).strip() == r14_sess["answer_zh"]
 
 
 def test_r3_p1_03b_scoped_obsidian_bundle_filters_research_qa_sessions(
