@@ -154,6 +154,38 @@ describe("UX Audit Remediation (2026-11-30 Chrome User Trial)", () => {
     expect(divergedMerged).toContain("## 上午组");
     expect(divergedMerged).toContain("## 午间组");
     expect(divergedMerged.match(/- \[ \] 各组校准/g)).toHaveLength(2);
+
+    // Pre-seeded empty heading skeleton edited in reverse order: Tab B fills ## 午间组, Tab A fills ## 上午组
+    cleanup();
+    savePersonalNote("vid-heading-template-reverse", {
+      text: "## 上午组\n## 午间组",
+      tags: [],
+    });
+    const reverseRender = render(
+      <UiLanguageProvider>
+        <ReaderPersonalNoteCard videoId="vid-heading-template-reverse" />
+      </UiLanguageProvider>,
+    );
+    const ta3 = reverseRender.getByLabelText("我的思考与批注内容") as HTMLTextAreaElement;
+    fireEvent.change(ta3, {
+      target: { value: "## 上午组\n- [ ] 各组校准\n## 午间组" },
+    });
+    savePersonalNote("vid-heading-template-reverse", {
+      text: "## 上午组\n## 午间组\n- [ ] 各组校准",
+      tags: [],
+    });
+    window.dispatchEvent(new StorageEvent("storage", { key: "yia.personal-notes.v1" }));
+    reverseRender.rerender(
+      <UiLanguageProvider>
+        <ReaderPersonalNoteCard videoId="vid-heading-template-reverse" />
+      </UiLanguageProvider>,
+    );
+    fireEvent.click(reverseRender.getByRole("button", { name: "合并并保留两边" }));
+    const templateMerged = readPersonalNote("vid-heading-template-reverse")?.text ?? "";
+    expect(templateMerged.match(/^## 上午组$/gm)).toHaveLength(1);
+    expect(templateMerged.match(/^## 午间组$/gm)).toHaveLength(1);
+    expect(templateMerged.match(/- \[ \] 各组校准/g)).toHaveLength(2);
+    expect(templateMerged).toBe("## 上午组\n- [ ] 各组校准\n## 午间组\n- [ ] 各组校准");
   });
 
   it("P1-03: exportObsidianVaultBundle sends local personal_notes via POST so Obsidian vault ZIP includes user notes & todos", async () => {
