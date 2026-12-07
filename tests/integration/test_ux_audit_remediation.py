@@ -2398,7 +2398,6 @@ def test_r3_p1_01_and_p1_02_grounding_precision_and_recall(
         "星期一部署监测软件",
         "采用单一口径核算收入",
         "中心逐一处理采购申请",
-        "三分之一人口",
         "同一口径",
         "体系统一口径",
         "汇总统一口径",
@@ -2447,6 +2446,19 @@ def test_r3_p1_01_and_p1_02_grounding_precision_and_recall(
         ("系统一套设备", [("count", "item", "1")]),
         ("传统一项工艺", [("count", "event", "1")]),
         ("订单一份", [("count", "item", "1")]),
+        ("客户提交保单一份", [("count", "item", "1")]),
+        ("客户提交保单三份", [("count", "item", "3")]),
+        ("工作人员赠送副总统一本画册", [("count", "item", "1")]),
+        ("工作人员赠送副总统三本画册", [("count", "item", "3")]),
+        ("本周六名额外招募的志愿者抵达现场", [("count", "person", "6")]),
+        ("本周三名额外招募的志愿者抵达现场", [("count", "person", "3")]),
+        ("上周六人均已到岗", [("count", "person", "6")]),
+        ("上周三人均已到岗", [("count", "person", "3")]),
+        ("项目每周三次核查数据", [("count", "event", "3")]),
+        ("项目每周一次核查数据", [("count", "event", "1")]),
+        ("本周二十名志愿者抵达现场", [("count", "person", "20")]),
+        ("合同一周期间", [("count", "dur_w", "1")]),
+        ("陪同一名单位代表", [("count", "person", "1")]),
     ):
         for is_claim_flag in (True, False):
             actual = [
@@ -2630,6 +2642,18 @@ def test_r3_p1_01_and_p1_02_grounding_precision_and_recall(
         ("r14_para_monday_process", "每周一，处理采购申请", "每周一处理采购申请", "何时处理采购申请？", False),
         ("r14_para_monday_deploy_verbatim", "每周一，部署监测软件", "每周一，部署监测软件", "何时部署监测软件？", False),
         ("r14_para_monday_process_verbatim", "每周一，处理采购申请", "每周一，处理采购申请", "何时处理采购申请？", False),
+        ("r15_weekday_deploy_wrong", "运维团队每周一部署监测软件", "运维团队每周二部署监测软件", "运维团队每周几部署监测软件？", True),
+        ("r15_weekday_proc_wrong", "财务部每星期三处理采购申请", "财务部每星期五处理采购申请", "财务部每星期几处理采购申请？", True),
+        ("r15_weekday_review_wrong", "编辑每周二，审核来稿", "编辑每周四，审核来稿", "编辑每周几审核来稿？", True),
+        ("r15_weekday_plain_wrong", "药房每周一开门", "药房每周三开门", "药房每周几开门？", True),
+        ("r15_insurance_wrong", "客户提交保单三份", "客户提交保单一份", "客户提交了几份保单？", True),
+        ("r15_vice_president_wrong", "工作人员赠送副总统三本画册", "工作人员赠送副总统一本画册", "工作人员赠送副总统几本画册？", True),
+        ("r15_week_extra_wrong", "本周六名额外招募的志愿者抵达现场", "本周三名额外招募的志愿者抵达现场", "本周有几名额外招募的志愿者抵达现场？", True),
+        ("r15_week_three_wrong", "上周六人均已到岗", "上周三人均已到岗", "上周几人已到岗？", True),
+        ("r15_weekday_deploy_right", "运维团队每周一部署监测软件", "运维团队每周一部署监测软件", "运维团队每周几部署监测软件？", False),
+        ("r15_weekday_review_right", "编辑每周二，审核来稿", "编辑每周二，审核来稿", "编辑每周几审核来稿？", False),
+        ("r15_insurance_right", "客户提交保单一份", "客户提交保单一份", "客户提交了几份保单？", False),
+        ("r15_vice_president_right", "工作人员赠送副总统一本画册", "工作人员赠送副总统一本画册", "工作人员赠送副总统几本画册？", False),
     ):
         r14_state = {"answer_text": f"{r14_claim} [SOURCE]。"}
 

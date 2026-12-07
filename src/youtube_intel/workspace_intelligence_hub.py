@@ -1105,87 +1105,44 @@ _TONGYI_SAFE_LEFT_CHARS: frozenset[str] = frozenset(
         "享", "持", "含", "盖", "循", "绕", "归", "占", "跨",
     }
 )
-# Safe Chinese characters that may immediately precede `单一` ("single/sole") without
-# forming a two-character `<X>单` compound (订单/账单/表单/工单/清单/名单/下单/接单/派单/...).
-_DANYI_SAFE_LEFT_CHARS: frozenset[str] = frozenset(
-    {
-        "在", "于", "的", "地", "得", "了", "着", "过",
-        "是", "为", "非", "属", "系", "即", "乃",
-        "用", "按", "照", "依", "以", "从", "自", "由",
-        "对", "向", "到", "至", "经", "据", "凭", "靠",
-        "就", "因", "把", "将", "被", "和", "与", "及", "或",
-        "仅", "只", "均", "都", "仍", "呈", "行", "取", "选",
-        "限", "保", "维", "持", "成", "有", "无", "含", "走",
-    }
-)
-# Non-classifier words following `统一` / `同一` / `单一` whose leading character happens to be
-# in `_CN_UNIT_PAT` (e.g. 统一口径 -> 一口, 统一部署 -> 一部, 统一处理 -> 一处, 同一位置 -> 一位).
-# Note: `一位位置工程师` has `unit_tail == "位位置工程师"` (starts with `"位位"`, NOT `"位置"`).
+# Strictly non-colliding compound stems following `统一` / `同一` / `单一` / `逐一`
+# whose leading character is in `_CN_UNIT_PAT` but can never form `<classifier> + <noun>`.
 _UNIFY_OR_SAME_NON_COUNT_PREFIXES: tuple[str, ...] = (
     "口径",
     "部署",
     "处理",
     "处置",
-    "位置",
-    "单位",
     "部门",
     "部件",
-    "部分",
-    "部位",
-    "周期",
-    "条件",
-    "成本",
-    "名称",
-    "名单",
+)
+# Strictly non-colliding compound verbs/nouns immediately following a weekday (`周一..周六`,
+# `星期一..星期六`, `礼拜一..礼拜六`) whose leading character is in `_CN_UNIT_PAT`.
+# Deliberately excludes any prefix starting with `名`/`人`/`次`/`位`/`本`/`份`/`条`/`项`/`个`/`天`/`日`/`月`/`年`/`周`/`成`/`支`/`所`/`只`/`套`
+# so real counts after `本周`/`上周`/`每周` (e.g. `本周六名额外招募`, `上周六人均已到岗`, `每周三次`) are never swallowed.
+_WEEKDAY_FOLLOW_NON_COUNT_PREFIXES: tuple[str, ...] = (
+    "部署",
+    "部门",
+    "部件",
+    "处理",
+    "处置",
+    "口径",
+    "单位",
     "回复",
     "回答",
-    "支持",
-    "人员",
-    "人数",
-    "所有",
-)
-_TONG_UNIFY_LEFT_NOUN_PREFIXES: dict[str, frozenset[str]] = {
-    # `系统`/`传统`/`总统` before a genuine count `一<unit>` (e.g. 系统一套, 传统一项, 总统一年),
-    # EXCEPT when preceded by characters forming a different 2-char word + `统一`
-    # (e.g. 体系统一口径, 宣传统一口径, 汇总统一口径, 老总统一部署).
-    "系": frozenset({"体", "联", "关", "谱", "世", "派", "院"}),
-    "传": frozenset({"宣", "上", "下", "回", "透", "流", "遗", "外", "网", "误"}),
-    "总": frozenset({"汇", "加", "归", "老", "副"}),
-}
-_ZHU_COMPOUND_LEFT_CHARS: frozenset[str] = frozenset({"追", "驱", "放", "角", "竞"})
-_WEEKDAY_DIGITS: frozenset[str] = frozenset({"一", "二", "三", "四", "五", "六"})
-_CN_NUM_OR_DIGIT_CHARS: frozenset[str] = frozenset(
-    "零〇一二两三四五六七八九十百千万亿0123456789"
-)
-# Unambiguous verbs / non-countable words immediately following a weekday (`周一..周六`,
-# `星期一..星期六`, `礼拜一..礼拜六`) whose leading character is in `_CN_UNIT_PAT`,
-# e.g. `每周一部署监测软件` (`一部`) or `每周一处理采购申请` (`一处`).
-# Deliberately excludes words that could collide with genuine counted nouns (`本地`, `日照`, `位置`, `项目`, `位数`, `份额`, `次日`).
-_WEEKDAY_FOLLOW_NON_COUNT_PREFIXES: tuple[str, ...] = (
-    "部署", "部门", "部件", "部分", "部位",
-    "处理", "处置", "处分", "处罚", "处于",
-    "口径", "口头", "口述",
-    "单位", "单独", "单方",
-    "回复", "回答", "汇报", "回顾", "回访", "回收", "回滚", "回测", "回归", "回传",
-    "支持", "支付", "支出", "支援",
-    "人员", "人数", "人均", "人工", "人力", "人事",
-    "名单", "名称", "名额", "名录",
-    "成本", "成果", "成员", "成立", "成交", "成为",
-    "折算", "折扣", "折旧",
-    "周期", "周报", "周会", "周边",
-    "月度", "月报", "月底", "月初", "月中", "月份",
-    "年度", "年报", "年底", "年初", "年中", "年份", "年终",
-    "日常", "日程", "日志", "日期", "日均",
-    "天气",
-    "间隔", "间接",
-    "轮班", "轮值", "轮询", "轮换", "轮岗",
-    "步骤",
-    "笔试", "笔记", "笔录",
-    "所有", "所在", "所属", "所谓",
-    "座谈", "座位",
-    "只能", "只要", "只有", "只是", "只需", "只做", "只看", "只测", "只收", "只发", "只保留", "只处理", "只部署",
-    "条件",
-    "台账", "套用", "张贴", "页面", "页码", "秒杀", "秒级",
+    "汇报",
+    "支付",
+    "折算",
+    "折扣",
+    "折旧",
+    "轮班",
+    "轮值",
+    "轮询",
+    "轮换",
+    "轮岗",
+    "座谈",
+    "座位",
+    "张贴",
+    "台账",
 )
 _UNIT_CLASS_MAP: dict[str, str] = {
     "件": "item",
@@ -1353,6 +1310,7 @@ _MEASURE_UNIT_CLASS_MAP: dict[str, str] = {
 _CN_UNIT_PAT = (
     r"小时|分钟|个月|星期|件|个|只|台|套|辆|本|篇|份|张|页|部|支|颗|块|处|项|条|种|次|轮|步|回|趟|笔|单|人|位|名|口|家|所|座|间|倍|成|折|天|日|周|月|年|岁|秒"
 )
+_CN_UNIT_START_RE = re.compile(rf"^(?:{_CN_UNIT_PAT})")
 _EN_UNIT_PAT = (
     r"items?|pieces?|units?|persons?|people|users?|days?|weeks?|months?|years?|hours?|minutes?|seconds?|times?"
 )
@@ -1405,19 +1363,8 @@ def _is_genuine_cn_count_match(
     unit_str = m.group(2)
     # Note: `_CN_COUNTED_RE` uses a lookahead for the unit, so `m.end()` points to the start of `unit_str`.
     unit_tail = text[m.end() :]
-    if raw_cn in _WEEKDAY_DIGITS and m.start() > 0:
-        is_weekday_prefix = False
-        if text[m.start() - 1] == "周" and (
-            m.start() < 2 or text[m.start() - 2] not in _CN_NUM_OR_DIGIT_CHARS
-        ):
-            is_weekday_prefix = True
-        elif (
-            m.start() >= 2
-            and text[m.start() - 2 : m.start()] in {"星期", "礼拜"}
-            and (m.start() < 3 or text[m.start() - 3] not in _CN_NUM_OR_DIGIT_CHARS)
-        ):
-            is_weekday_prefix = True
-        if is_weekday_prefix and unit_tail.startswith(_WEEKDAY_FOLLOW_NON_COUNT_PREFIXES):
+    if m.start() > 0 and text[m.start() - 1] in {"周", "期", "拜"}:
+        if any(ws <= m.start() < we for ws, we, _ in _extract_weekdays_with_spans(text)):
             return False
     if raw_cn != "一":
         return True
@@ -1434,20 +1381,18 @@ def _is_genuine_cn_count_match(
         prev_ch = text[m.start() - 1]
         if (
             tail_slice.startswith("一位置")
+            and not tail_slice.startswith("一位置业")
             and prev_ch in {"同", "这", "那", "该", "此", "任", "某", "唯", "单", "另"}
         ):
             return False
-        if prev_ch in {"唯", "另", "之"}:
+        if prev_ch in {"唯", "另"}:
             return False
         prev2 = text[m.start() - 2] if m.start() >= 2 else ""
         prev2_non_cjk = not prev2 or not ("\u4e00" <= prev2 <= "\u9fff")
         if prev_ch == "统":
-            if prev2 not in _TONG_UNIFY_LEFT_NOUN_PREFIXES:
-                return False
             if unit_tail.startswith(_UNIFY_OR_SAME_NON_COUNT_PREFIXES):
                 return False
-            prev3 = text[m.start() - 3] if m.start() >= 3 else ""
-            if prev3 and prev3 in _TONG_UNIFY_LEFT_NOUN_PREFIXES[prev2]:
+            if prev2 not in {"系", "传", "总"}:
                 return False
         if prev_ch == "同" and (
             prev2_non_cjk
@@ -1455,13 +1400,9 @@ def _is_genuine_cn_count_match(
             or unit_tail.startswith(_UNIFY_OR_SAME_NON_COUNT_PREFIXES)
         ):
             return False
-        if prev_ch == "单" and (
-            prev2_non_cjk
-            or prev2 in _DANYI_SAFE_LEFT_CHARS
-            or unit_tail.startswith(_UNIFY_OR_SAME_NON_COUNT_PREFIXES)
-        ):
+        if prev_ch == "单" and unit_tail.startswith(_UNIFY_OR_SAME_NON_COUNT_PREFIXES):
             return False
-        if prev_ch == "逐" and (not prev2 or prev2 not in _ZHU_COMPOUND_LEFT_CHARS):
+        if prev_ch == "逐" and unit_tail.startswith(_UNIFY_OR_SAME_NON_COUNT_PREFIXES):
             return False
     if is_claim and unit_str == "个":
         prefix = text[max(0, m.start() - 4) : m.start()]
@@ -1887,6 +1828,15 @@ def _extract_typed_facts_cached(
                 masked_chars[c_pos] = " "
         masked = "".join(masked_chars)
 
+    # Mask weekday expressions before Chinese counted numeral extraction (handled by weekday qualifier facet)
+    weekday_spans = _extract_weekdays_with_spans(masked)
+    if weekday_spans:
+        masked_chars = list(masked)
+        for w_start, w_end, _dow in weekday_spans:
+            for w_pos in range(w_start, w_end):
+                masked_chars[w_pos] = " "
+        masked = "".join(masked_chars)
+
     # 8. Remaining bare Arabic numbers (not bound to units)
     for m in _ARABIC_BARE_RE.finditer(masked):
         val = _scale_decimal(m.group(2), m.group(3), m.group(1))
@@ -2267,6 +2217,79 @@ def _extract_clock_times_with_spans(text: str) -> list[tuple[int, int, str]]:
     return hits
 
 
+_WEEKDAY_DAY_MAP: dict[str, str] = {
+    "一": "1",
+    "二": "2",
+    "三": "3",
+    "四": "4",
+    "五": "5",
+    "六": "6",
+    "日": "7",
+    "天": "7",
+}
+_WEEKDAY_EN_MAP: dict[str, str] = {
+    "monday": "1",
+    "tuesday": "2",
+    "wednesday": "3",
+    "thursday": "4",
+    "friday": "5",
+    "saturday": "6",
+    "sunday": "7",
+}
+_WEEKDAY_ZH_RE = re.compile(
+    r"(?<![零〇一二两三四五六七八九十百千万亿\d])"
+    r"(?P<prefix>星期|礼拜|周)"
+    r"(?P<day>[一二三四五六日天])"
+)
+_WEEKDAY_EN_RE = re.compile(
+    r"\b(monday|tuesday|wednesday|thursday|friday|saturday|sunday)\b",
+    re.IGNORECASE,
+)
+_WEEKDAY_NUMERAL_CONT_RE = re.compile(
+    r"^(?:[百千万亿]|十(?![点时分])[零〇一二两三四五六七八九]?)"
+)
+_WEEKDAY_RI_NON_DOW_NEXT: frozenset[str] = frozenset(
+    {"常", "志", "期", "均", "程", "报", "历", "照", "间", "内", "终", "前", "后"}
+)
+_WEEKDAY_TIAN_NON_DOW_NEXT: frozenset[str] = frozenset({"气", "然", "数", "花"})
+
+
+def _extract_weekdays_with_spans(text: str) -> list[tuple[int, int, str]]:
+    """Extract canonical weekday tokens (`'1'`..`'7'`) with non-overlapping character spans.
+
+    Preserves real counts after `本周`/`上周`/`每周` (e.g. `每周三次`, `本周六名`, `上周六人`, `本周二十名`).
+    """
+    raw = str(text or "")
+    if not raw:
+        return []
+    hits: list[tuple[int, int, str]] = []
+    for m in _WEEKDAY_ZH_RE.finditer(raw):
+        day = m.group("day")
+        tail = raw[m.end() :]
+        if day == "日":
+            if tail and tail[0] in _WEEKDAY_RI_NON_DOW_NEXT:
+                continue
+        elif day == "天":
+            if tail and tail[0] in _WEEKDAY_TIAN_NON_DOW_NEXT:
+                continue
+        else:
+            if _WEEKDAY_NUMERAL_CONT_RE.match(tail):
+                continue
+            if _CN_UNIT_START_RE.match(tail) and not tail.startswith(
+                _WEEKDAY_FOLLOW_NON_COUNT_PREFIXES
+            ):
+                continue
+        dow = _WEEKDAY_DAY_MAP.get(day)
+        if dow is not None:
+            hits.append((m.start(), m.end(), dow))
+    for m in _WEEKDAY_EN_RE.finditer(raw):
+        dow = _WEEKDAY_EN_MAP.get(m.group(1).lower())
+        if dow is not None:
+            hits.append((m.start(), m.end(), dow))
+    hits.sort(key=lambda item: item[0])
+    return hits
+
+
 @lru_cache(maxsize=4096)
 def _extract_qualifier_facets_cached(text: str) -> frozenset[tuple[str, str]]:
     """Extract mutually-exclusive slot-qualifier facets (e.g. time_of_day, clock_time, group_label, shade/sun)."""
@@ -2282,6 +2305,8 @@ def _extract_qualifier_facets_cached(text: str) -> frozenset[tuple[str, str]]:
             facets.add((kind, val))
     for _cs, _ce, hhmm in _extract_clock_times_with_spans(cleaned):
         facets.add(("clock_time", hhmm))
+    for _ws, _we, dow in _extract_weekdays_with_spans(cleaned):
+        facets.add(("weekday", dow))
     for m in _GROUP_LABEL_FACET_RE.finditer(cleaned):
         letter = (m.group(1) or m.group(2) or "").strip().lower()
         if letter:
@@ -2350,11 +2375,11 @@ def _qualifier_facets_conflict(
         )
     for kind, val in claim_facets:
         frag_vals = {ev_val for ek, ev_val in frag_facets if ek == kind}
-        if kind == "clock_time":
-            ev_clock_vals = frag_vals | {
-                ev_val for ek, ev_val in context_facets if ek == "clock_time"
+        if kind in {"clock_time", "weekday"}:
+            ev_strict_vals = frag_vals | {
+                ev_val for ek, ev_val in context_facets if ek == kind
             }
-            if val not in ev_clock_vals:
+            if val not in ev_strict_vals:
                 return True
             continue
         if (
@@ -3873,7 +3898,7 @@ def _evaluate_clause_against_cited_evidence_cached(
                     if not (used_comparative_transition and "time_of_day" in existing_sub_kinds):
                         for fk, fv in claim_facets:
                             if (
-                                fk in {"time_of_day", "clock_time", "group_label", "half_year", "quarter"}
+                                fk in {"time_of_day", "clock_time", "weekday", "group_label", "half_year", "quarter"}
                                 and facet_counts.get(fk, 0) == 1
                                 and fk not in existing_sub_kinds
                             ):
@@ -4026,13 +4051,17 @@ def _evaluate_clause_against_cited_evidence_cached(
     non_num_group_facets = {
         f for f in non_num_facets if f[0] in {"group_label", "exp_role"}
     }
+    conflict_facet_kinds = {
+        "group_label",
+        "exp_role",
+        "clock_time",
+        "weekday",
+        "time_of_day",
+    }
     non_num_conflict_facets = {
-        f
-        for f in non_num_facets
-        if f[0] in {"group_label", "exp_role", "clock_time", "time_of_day"}
+        f for f in non_num_facets if f[0] in conflict_facet_kinds
     }
     if non_num_conflict_facets and excerpts:
-        conflict_facet_kinds = {"group_label", "exp_role", "clock_time", "time_of_day"}
         part_conflict_facets = [
             {
                 f
