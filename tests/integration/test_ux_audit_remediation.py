@@ -2335,17 +2335,26 @@ def test_r3_p1_01_and_p1_02_grounding_precision_and_recall(
         res_mode = hub.ask_research_question({"question": question})
         sess_mode = res_mode["session"]
         assert sess_mode["refused"] is False, f"{mode} should not refuse: {sess_mode}"
+        md_match = re.search(
+            r"^## 综合结论\n(.*?)(?=\n## |\Z)",
+            sess_mode["obsidian_markdown"],
+            re.M | re.S,
+        )
+        assert md_match is not None, f"{mode} missing 综合结论: {sess_mode['obsidian_markdown']}"
+        md_conclusion = md_match.group(1).strip()
+        assert md_conclusion == sess_mode["answer_zh"]
         for req_term in required_terms:
             assert req_term in sess_mode["answer_zh"], f"{mode} missing {req_term}: {sess_mode['answer_zh']}"
+            assert req_term in md_conclusion, f"{mode} md_conclusion missing {req_term}: {md_conclusion}"
         if mode == "r10_noon_value_metric_first":
             assert "35°C" not in sess_mode["answer_zh"]
-            assert "9°C" in sess_mode["obsidian_markdown"]
+            assert "9°C" in md_conclusion
         elif mode == "r11_metric_abs_in_answer_noon":
             assert "午间温差为 9°C" in sess_mode["answer_zh"]
-            assert "午间温差为 9°C" in sess_mode["obsidian_markdown"]
+            assert "午间温差为 9°C" in md_conclusion
         elif mode == "r11_metric_abs_in_answer_morning":
             assert "上午温差为 8°C" in sess_mode["answer_zh"]
-            assert "上午温差为 8°C" in sess_mode["obsidian_markdown"]
+            assert "上午温差为 8°C" in md_conclusion
         elif mode in {
             "r12_noon_same_position_verbatim",
             "r12_noon_same_position_short",
@@ -2353,10 +2362,10 @@ def test_r3_p1_01_and_p1_02_grounding_precision_and_recall(
             "r12_cn_compound_counts_verbatim",
             "r12_generic_corpus_leadin_ok",
         }:
-            assert "9°C" in sess_mode["obsidian_markdown"]
+            assert "9°C" in md_conclusion
             assert "CITATION_FACT_CONFLICT" not in sess_mode["scope"].get("pruned_reasons", [])
         elif mode in {"r12_metric_comma_joined_noon", "r12_metric_comma_joined_reversed", "r12_metric_conjunction_joined_noon"}:
-            assert "午间温差为 9°C" in sess_mode["obsidian_markdown"]
+            assert "午间温差为 9°C" in md_conclusion
         elif mode == "r12_metric_multi_comma_same_period_no_dup":
             assert "午间温差为 9°C" not in sess_mode["answer_zh"]
 
@@ -2372,29 +2381,51 @@ def test_r3_p1_01_and_p1_02_grounding_precision_and_recall(
 
     for non_count_phrase in (
         "同一位置",
-        "一部分",
-        "统一口径",
-        "一位小数",
+        "同一处",
+        "同一天",
         "同一周期",
         "同一项目",
-        "下一步",
+        "一部分",
+        "另一处",
+        "这一位置",
     ):
-        assert [
-            f for f in _extract_typed_facts(non_count_phrase, is_claim=True) if f.kind == "count"
-        ] == [], f"Unexpected count extracted from {non_count_phrase}"
-    assert [(f.kind, f.unit, f.value) for f in _extract_typed_facts("一位专家", is_claim=True)] == [
-        ("count", "person", "1")
-    ]
-    assert [(f.kind, f.unit, f.value) for f in _extract_typed_facts("三份报告", is_claim=True)] == [
-        ("count", "item", "3")
-    ]
-    assert [(f.kind, f.unit, f.value) for f in _extract_typed_facts("仅测了一处", is_claim=True)] == [
-        ("count", "item", "1")
-    ]
-    assert [(f.kind, f.unit, f.value) for f in _extract_typed_facts("两处相差 9°C", is_claim=True)] == [
-        ("measure", "temp_c", "9"),
-        ("count", "item", "2"),
-    ]
+        for is_claim_flag in (True, False):
+            assert [
+                f
+                for f in _extract_typed_facts(non_count_phrase, is_claim=is_claim_flag)
+                if f.kind == "count"
+            ] == [], f"Unexpected count extracted from {non_count_phrase} (is_claim={is_claim_flag})"
+
+    for phrase, expected_facts in (
+        ("一位专家", [("count", "person", "1")]),
+        ("三份报告", [("count", "item", "3")]),
+        ("三日内", [("count", "dur_d", "3")]),
+        ("三位数据员", [("count", "person", "3")]),
+        ("四位数据员", [("count", "person", "4")]),
+        ("一位数学家", [("count", "person", "1")]),
+        ("三位数学家", [("count", "person", "3")]),
+        ("两位数控工程师", [("count", "person", "2")]),
+        ("三位数控工程师", [("count", "person", "3")]),
+        ("两份额外的报告", [("count", "item", "2")]),
+        ("三份额外的报告", [("count", "item", "3")]),
+        ("三本地理教材", [("count", "item", "3")]),
+        ("四本地理教材", [("count", "item", "4")]),
+        ("两次日照测量", [("count", "event", "2")]),
+        ("三次日照测量", [("count", "event", "3")]),
+        ("三条条例", [("count", "event", "3")]),
+        ("四条条例", [("count", "event", "4")]),
+        ("合同一年", [("count", "dur_y", "1")]),
+        ("陪同一位专家", [("count", "person", "1")]),
+        ("一位位置工程师", [("count", "person", "1")]),
+        ("仅测了一处", [("count", "item", "1")]),
+        ("两处相差 9°C", [("measure", "temp_c", "9"), ("count", "item", "2")]),
+    ):
+        for is_claim_flag in (True, False):
+            actual = [
+                (f.kind, f.unit, f.value)
+                for f in _extract_typed_facts(phrase, is_claim=is_claim_flag)
+            ]
+            assert actual == expected_facts, f"{phrase} (is_claim={is_claim_flag}) -> {actual}"
 
     current_case["mode"] = "r10_noon_abs_only_takeaway"
     abs_only_sess = hub.ask_research_question({"question": question})["session"]
@@ -2497,6 +2528,63 @@ def test_r3_p1_01_and_p1_02_grounding_precision_and_recall(
         for term in forbidden_terms:
             assert term not in sess["answer_zh"], f"{bad_mode} leaked {term}: {sess['answer_zh']}"
         assert "9°C" in sess["answer_zh"]
+
+    for key, src_text, wrong_num, right_num, prompt in (
+        ("analysts", "会场共有三位数据员", "四位数据员", "三位数据员", "会场共有几位数据员？"),
+        ("mathematician", "会场只有一位数学家", "三位数学家", "一位数学家", "会场有几位数学家？"),
+        ("cnc", "会场共有两位数控工程师", "三位数控工程师", "两位数控工程师", "会场共有几位数控工程师？"),
+        ("extra_reports", "档案员收到两份额外的报告", "三份额外的报告", "两份额外的报告", "档案员共收到几份额外的报告？"),
+        ("textbooks", "学校购入三本地理教材", "四本地理教材", "三本地理教材", "学校购入几本地理教材？"),
+        ("solar", "研究小组完成两次日照测量", "三次日照测量", "两次日照测量", "研究小组完成几次日照测量？"),
+        ("regulations", "材料附有三条条例", "四条条例", "三条条例", "材料附有多少条条例？"),
+    ):
+        sub_state = {"answer_text": ""}
+
+        def _count_stub(
+            *, system_prompt: str, user_prompt: str, **_kw: object
+        ) -> tuple[dict[str, object], str, str]:
+            del system_prompt
+            m_lbl = re.search(r"\[(E\d+)\]", user_prompt)
+            ref_lbl = m_lbl.group(1) if m_lbl is not None else "E1"
+            ans_text = sub_state["answer_text"].replace("[SOURCE]", f"[{ref_lbl}]")
+            return (
+                {
+                    "answerable": True,
+                    "answer_zh": ans_text,
+                    "key_takeaways_zh": [],
+                    "action_items_zh": [],
+                    "citations": [{"ref": ref_lbl, "note_zh": ""}],
+                },
+                "ollama",
+                "qwen3.5:9b",
+            )
+
+        sub_dir = tmp_path / f"r13_cnt_{key}"
+        sub_dir.mkdir(parents=True, exist_ok=True)
+        sub_env = _build_env(sub_dir, monkeypatch, completer=_StubCompleter(_count_stub))
+        sub_hub = sub_env["hub"]
+        sub_hub._now = _advancing_now
+        sub_imp = LocalContentProvider(sub_env["repo"], sub_env["data_root"], now=lambda: NOW)
+        doc_bytes = f"{src_text}。".encode("utf-8")
+        sub_imp.import_stream("会议实录.txt", io.BytesIO(doc_bytes), len(doc_bytes))
+
+        sub_state["answer_text"] = f"{src_text} [SOURCE]。"
+        ok_sess = sub_hub.ask_research_question({"question": prompt})["session"]
+        ok_md = re.search(r"^## 综合结论\n(.*?)(?=\n## |\Z)", ok_sess["obsidian_markdown"], re.M | re.S)
+        assert ok_md is not None
+        assert ok_sess["refused"] is False
+        assert ok_sess["answer_zh"].startswith(f"{src_text} [")
+        assert ok_md.group(1).strip() == ok_sess["answer_zh"]
+        assert len(ok_sess["citations"]) >= 1
+
+        wrong_clause = src_text.replace(right_num, wrong_num)
+        sub_state["answer_text"] = f"{wrong_clause} [SOURCE]。"
+        bad_sess = sub_hub.ask_research_question({"question": prompt})["session"]
+        assert bad_sess["refused"] is True, f"{key} wrong count should refuse: {bad_sess}"
+        assert bad_sess["fact_verification_state"] == "CITATION_FACT_CONFLICT"
+        assert bad_sess["citations"] == []
+        assert wrong_num not in bad_sess["answer_zh"]
+        assert wrong_num not in bad_sess["obsidian_markdown"]
 
 
 def test_r3_p1_03b_scoped_obsidian_bundle_filters_research_qa_sessions(

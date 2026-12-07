@@ -1089,67 +1089,35 @@ _CN_NUM_UNITS: dict[str, int] = {
     "亿": 100000000,
 }
 _IDIOMATIC_ONE_PREFIX_RE = re.compile(
-    r"^(?:一直|一般|一起|一定|一些|一面|一方面|一系列|一切|一向|一共|一旦|万一|一下|一下子|一刻|一口气|一贯|一再|一律|一并|一致|一人(?:公司|企业|团队|创业)|一家(?:人|之言)|一步(?:到位|步)|一点(?:点|儿)|一种(?:方式|方法|模式|机制))"
+    r"^(?:一直|一般|一起|一定|一些|一面|一方面|一系列|一切|一向|一共|一旦|万一|一下|一下子|一刻|一口气|一贯|一再|一律|一并|一致|一部分|一人(?:公司|企业|团队|创业)|一家(?:人|之言)|一步(?:到位|步)|一点(?:点|儿)|一种(?:方式|方法|模式|机制))"
 )
-_REFERENTIAL_ONE_PREFIX_CHARS: frozenset[str] = frozenset(
+_TONG_COMPOUND_LEFT_CHARS: frozenset[str] = frozenset(
     {
-        "同",
-        "唯",
-        "统",
-        "单",
-        "任",
-        "某",
-        "每",
-        "另",
-        "这",
-        "那",
-        "该",
-        "此",
-        "下",
-        "上",
-        "前",
-        "后",
-        "进",
-        "退",
-        "更",
-        "逐",
-        "归",
+        "合",
+        "陪",
+        "协",
+        "连",
+        "共",
+        "不",
+        "相",
+        "如",
+        "等",
+        "雷",
+        "趋",
+        "认",
+        "赞",
+        "随",
+        "会",
+        "异",
+        "视",
+        "混",
+        "大",
+        "小",
+        "求",
+        "存",
+        "胡",
     }
 )
-_NON_CLASSIFIER_UNIT_COMPOUND_MAP: dict[str, re.Pattern[str]] = {
-    "位": re.compile(r"^位(?:置|点|数|小数|于|次|移|差|面)"),
-    "部": re.compile(r"^部(?:分|门|署|件|位|队)"),
-    "条": re.compile(r"^条(?:件|款|例|目|理|纹)"),
-    "项": re.compile(r"^项(?:目)"),
-    "口": re.compile(r"^口(?:径|碑|气|吻|号|头|味)"),
-    "处": re.compile(r"^处(?:理|于|境|所|方|分|置)"),
-    "单": re.compile(r"^单(?:位|元|独|纯|一|日|次|个|项|侧|向|边|调|薄|据|词)"),
-    "名": re.compile(r"^名(?:称|字|单|义|额|目|词|声|片)"),
-    "间": re.compile(r"^间(?:隔|接|断|歇|隙|距)"),
-    "成": re.compile(r"^成(?:本|果|功|分|长|员|立|绩|熟|因|效|交|品|套)"),
-    "回": re.compile(r"^回(?:答|复|顾|报|归|收|落|升|响|溯|避|退|滚|传)"),
-    "所": re.compile(r"^所(?:以|有|在|谓|属|需|得|述|示|载|致|见)"),
-    "支": re.compile(r"^支(?:持|撑|付|出|配|柱)"),
-    "本": re.compile(r"^本(?:身|质|地|土|次|轮|文|来|领)"),
-    "日": re.compile(r"^日(?:照|期|常|志|历|程|均)"),
-    "天": re.compile(r"^天(?:气|然|生|空|花|平)"),
-    "周": re.compile(r"^周(?:期|边|围|密|全|转|年)"),
-    "月": re.compile(r"^月(?:度|份|均|报|亮)"),
-    "年": re.compile(r"^年(?:度|份|轻|龄|代|均|报|限)"),
-    "笔": re.compile(r"^笔(?:记|者|画)"),
-    "页": re.compile(r"^页(?:面|签|码)"),
-    "篇": re.compile(r"^篇(?:幅|章)"),
-    "份": re.compile(r"^份(?:额)"),
-    "次": re.compile(r"^次(?:序|要|级|日)"),
-    "步": re.compile(r"^步(?:骤|调|伐|入|行)"),
-    "座": re.compile(r"^座(?:标|位|谈|舱)"),
-    "折": re.compile(r"^折(?:射|扣|叠|中|合|损|旧|腾)"),
-    "倍": re.compile(r"^倍(?:数|率|增)"),
-    "轮": re.compile(r"^轮(?:廓|换|询|流|番|胎)"),
-    "种": re.compile(r"^种(?:类|群|植|子)"),
-    "套": re.compile(r"^套(?:路|餐|利)"),
-    "台": re.compile(r"^台(?:阶|风|词|面)"),
-}
 _UNIT_CLASS_MAP: dict[str, str] = {
     "件": "item",
     "个": "item",
@@ -1363,33 +1331,37 @@ def _is_genuine_cn_count_match(
     *,
     is_claim: bool = False,
 ) -> bool:
-    """Return False when a `_CN_COUNTED_RE` match is an idiom, referential `一`, or non-classifier compound."""
+    """Return False only for idiomatic/referential `一`; never suppress Chinese counts >= 2."""
+    raw_cn = m.group(1)
+    if raw_cn != "一":
+        return True
     tail_slice = text[m.start() :]
     if _IDIOMATIC_ONE_PREFIX_RE.match(tail_slice):
         return False
-    raw_cn = m.group(1)
     unit_str = m.group(2)
     if (
-        raw_cn == "一"
-        and unit_str == "步"
+        unit_str == "步"
         and m.start() > 0
         and text[m.start() - 1] in {"进", "退", "更"}
     ):
         return False
-    non_cls_pat = _NON_CLASSIFIER_UNIT_COMPOUND_MAP.get(unit_str)
-    if non_cls_pat is not None and non_cls_pat.match(tail_slice[len(raw_cn) :]):
-        return False
-    if is_claim:
+    if m.start() > 0:
+        prev_ch = text[m.start() - 1]
         if (
-            raw_cn == "一"
-            and m.start() > 0
-            and text[m.start() - 1] in _REFERENTIAL_ONE_PREFIX_CHARS
+            tail_slice.startswith("一位置")
+            and prev_ch in {"同", "这", "那", "该", "此", "任", "某", "唯", "单", "另"}
         ):
             return False
-        if raw_cn == "一" and unit_str == "个":
-            prefix = text[max(0, m.start() - 4) : m.start()]
-            if not re.search(r"(?:人数|数量|共有|总计|共|为|达|仅|剩)", prefix):
-                return False
+        if prev_ch in {"唯", "另"}:
+            return False
+        if prev_ch == "同" and (
+            m.start() < 2 or text[m.start() - 2] not in _TONG_COMPOUND_LEFT_CHARS
+        ):
+            return False
+    if is_claim and unit_str == "个":
+        prefix = text[max(0, m.start() - 4) : m.start()]
+        if not re.search(r"(?:人数|数量|共有|总计|共|为|达|仅|剩)", prefix):
+            return False
     return True
 
 
